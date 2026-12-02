@@ -854,7 +854,7 @@ impl TokioClientWorker {
     async fn handle_command(&mut self, command: TokioClientCommand) {
         let result = match command {
             TokioClientCommand::PublishTracked(request) => {
-                self.admit_tracked(&request).await;
+                self.admit_tracked(request).await;
                 Ok(())
             }
             TokioClientCommand::Connect => {
@@ -1153,7 +1153,7 @@ impl TokioClientWorker {
         }
     }
 
-    async fn admit_tracked(&mut self, request: &super::tracked::TrackedCommand) {
+    async fn admit_tracked(&mut self, mut request: super::tracked::TrackedCommand) {
         if let Err(error) = self.check_tracked_admission() {
             request.receipt.fail(error);
             return;
@@ -1169,7 +1169,7 @@ impl TokioClientWorker {
                 // A callback may have admitted more output. Preserve its order
                 // and recheck the connection after each drain.
                 Ok(()) if self.engine.has_pending_output() => continue,
-                Ok(()) => self.engine.publish_encoded(request.command.clone(), None),
+                Ok(()) => self.engine.publish_encoded(request.take_command(), None),
                 Err(error) => Err(error),
             };
             match result {
