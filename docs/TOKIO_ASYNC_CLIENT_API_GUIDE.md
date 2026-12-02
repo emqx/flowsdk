@@ -20,6 +20,8 @@ acknowledgement or local completion; they do not block a runtime thread.
 | `publish_with_command_admitted` (all QoS levels) | The engine validated and admitted this publication; no transport write or broker acknowledgement is promised |
 | `try_publish_tracked` | A command entered the worker queue and returned an operation receipt without yielding |
 | `try_publish_tracked_recover` | The same tracked submission, returning the original command on a full or closed queue |
+| `reserve_publish_tracked` | One worker command-queue slot is reserved; no publication has been submitted |
+| `TrackedPublishPermit::send` | A tracked command is submitted synchronously and its operation receipt returned |
 | `PublishOperation::wait` | Engine admission for QoS 0; PUBACK/PUBCOMP or a broker rejection for QoS 1/2 |
 | `PublishDrain::drain_through` | This operation's initial transport write completed locally; broker delivery is not implied |
 | `puback`, `pubrec`, `pubcomp` | The engine validated the receive stage, queued the acknowledgement, and updated its state |
@@ -61,6 +63,19 @@ with its buffers intact. Callers can move it into a later attempt without
 cloning the topic, payload or properties first. The worker also consumes the
 command's buffers when admitting it. The original `try_publish_tracked` keeps
 its `MqttClientError` return type and discards unsubmitted commands on error.
+Both nonblocking methods reserve capacity before allocating a receipt.
+
+To wait for backpressure without a retry timer, use
+`reserve_publish_tracked().await`, optionally wrapped in `timeout_at`. Cancelling
+that wait submits nothing and leaves the command with its caller. The returned
+`TrackedPublishPermit` holds one slot in the existing command queue. Its synchronous
+`send(command, deadline)` transfers ownership and returns the receipt without an
+intervening suspension. Save the operation before awaiting confirmation. Dropping
+an unused permit releases its slot; keep permits short-lived because they also
+consume capacity needed by control commands. A permit acquired before queue closure
+can still submit: if the worker has stopped, its receipt reports terminal failure.
+The confirmation deadline does not bound the preceding capacity wait; apply the
+same absolute deadline to both when the entire submission needs a time bound.
 
 ```rust
 use flowsdk::mqtt_client::commands::PublishCommand;

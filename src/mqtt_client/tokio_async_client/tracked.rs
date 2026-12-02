@@ -220,6 +220,45 @@ impl Drop for TrackedCommand {
     }
 }
 
+/// One reserved slot in the worker's bounded command queue.
+///
+/// No publication or receipt exists until [`Self::send`]. Dropping the permit
+/// releases its capacity without submitting anything. Send or drop promptly:
+/// holding it consumes capacity also used by connection and control commands.
+#[derive(Debug)]
+#[must_use = "Send a tracked publication or drop the permit to release capacity"]
+pub struct TrackedPublishPermit<'a> {
+    permit: mpsc::Permit<'a, TokioClientCommand>,
+    sender: &'a mpsc::Sender<TokioClientCommand>,
+}
+
+impl TrackedPublishPermit<'_> {
+    /// Submit without yielding and return the receipt before the caller can be
+    /// cancelled. The deadline bounds confirmation waiting, not publication.
+    ///
+    /// A reservation may send after the worker starts closing its queue. If the
+    /// worker stops before admission, the receipt reports that terminal failure.
+    pub fn send(self, command: PublishCommand, deadline: Deadline) -> PublishOperation {
+        let receipt = Arc::new(Receipt::new(deadline));
+        if !self.sender.is_closed() {
+            self.permit
+                .send(TokioClientCommand::PublishTracked(TrackedCommand {
+                    command: Some(command),
+                    receipt: receipt.clone(),
+                }));
+        }
+        // A permit can send after receiver teardown has drained the queue.
+        // Recheck after sending so that race cannot strand an unadmitted receipt.
+        // Already admitted operations retain their graceful shutdown milestones.
+        if self.sender.is_closed() && !receipt.is_admitted() {
+            receipt.fail(MqttClientError::OperationCancelled {
+                operation: "publish worker stopped before admission".into(),
+            });
+        }
+        PublishOperation::new(receipt)
+    }
+}
+
 impl TokioAsyncMqttClient {
     /// Enqueue without yielding, so the caller can retain its receipt atomically.
     /// A full command channel has not admitted the publication and is retryable.
@@ -250,22 +289,60 @@ impl TokioAsyncMqttClient {
         command: PublishCommand,
         deadline: Deadline,
     ) -> Result<PublishOperation, mpsc::error::TrySendError<PublishCommand>> {
-        let receipt = Arc::new(Receipt::new(deadline));
+        let permit = match self.command_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return Err(mpsc::error::TrySendError::Full(command));
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(mpsc::error::TrySendError::Closed(command));
+            }
+        };
+        Ok(TrackedPublishPermit {
+            permit,
+            sender: &self.command_tx,
+        }
+        .send(command, deadline))
+    }
+
+    /// Wait for command-queue capacity without submitting or allocating a receipt.
+    ///
+    /// Cancelling this wait submits nothing and leaves the caller's command
+    /// untouched; it only loses the caller's place in the capacity wait queue.
+    /// There is no implicit timeout. Apply a deadline to this wait separately,
+    /// then use [`TrackedPublishPermit::send`] to submit and retain the operation
+    /// without an intervening suspension. Queue closure returns `ChannelClosed`.
+    /// This queue is not serviced while an event callback is blocked.
+    ///
+    /// ```no_run
+    /// use flowsdk::mqtt_client::{commands::PublishCommand, TokioAsyncMqttClient};
+    /// use flowsdk::mqtt_client::tokio_async_client::PublishOperation;
+    /// use tokio::time::{timeout_at, Instant};
+    ///
+    /// # async fn submit(
+    /// #     client: &TokioAsyncMqttClient,
+    /// #     command: PublishCommand,
+    /// #     deadline: Instant,
+    /// # ) -> Result<PublishOperation, Box<dyn std::error::Error>> {
+    /// let permit = timeout_at(deadline, client.reserve_publish_tracked()).await??;
+    /// let operation = permit.send(command, deadline);
+    /// // Save this operation before awaiting its confirmation.
+    /// # Ok(operation)
+    /// # }
+    /// ```
+    pub async fn reserve_publish_tracked(
+        &self,
+    ) -> Result<TrackedPublishPermit<'_>, MqttClientError> {
         self.command_tx
-            .try_send(TokioClientCommand::PublishTracked(TrackedCommand {
-                command: Some(command),
-                receipt: receipt.clone(),
-            }))
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(TokioClientCommand::PublishTracked(
-                    mut request,
-                )) => mpsc::error::TrySendError::Full(request.take_command()),
-                mpsc::error::TrySendError::Closed(TokioClientCommand::PublishTracked(
-                    mut request,
-                )) => mpsc::error::TrySendError::Closed(request.take_command()),
-                _ => unreachable!("only a tracked publish was submitted"),
-            })?;
-        Ok(PublishOperation::new(receipt))
+            .reserve()
+            .await
+            .map(|permit| TrackedPublishPermit {
+                permit,
+                sender: &self.command_tx,
+            })
+            .map_err(|_| MqttClientError::ChannelClosed {
+                channel: "tracked command queue".into(),
+            })
     }
 }
 

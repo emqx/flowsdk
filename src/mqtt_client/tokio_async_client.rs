@@ -32,7 +32,7 @@ use super::opts::MqttClientOptions;
 
 mod admission;
 mod tracked;
-pub use tracked::{PublishDrain, PublishOperation, TrackedPublishError};
+pub use tracked::{PublishDrain, PublishOperation, TrackedPublishError, TrackedPublishPermit};
 mod worker;
 use admission::{AdmissionBudget, AdmissionPermit, PublishAdmission};
 pub use admission::{PublishAdmissionConfig, PublishBatchAdmission, PublishBatchAdmissionError};
