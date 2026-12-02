@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 struct Fixture {
     client: TokioAsyncMqttClient,
@@ -261,5 +264,151 @@ async fn reserved_send_racing_receiver_drop_does_not_strand_receipts() {
         })
         .await
         .expect("worker teardown must fail both receipt milestones promptly");
+    }
+}
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl WakeCount {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmation_and_write_progress_only_wake_their_own_waiters() {
+    for confirmation_first in [false, true] {
+        let deadline = Deadline::now() + Duration::from_secs(10);
+        let receipt = Arc::new(Receipt::new(deadline));
+        let mut operation = PublishOperation::new(receipt.clone());
+        let drain = operation.drain_receipt();
+        let other_drain = drain.clone();
+        let mut confirmation = Box::pin(operation.wait());
+        let mut writing = Box::pin(drain.drain_through(deadline));
+        let mut other_writing = Box::pin(other_drain.drain_through(deadline));
+        let confirms = Arc::new(WakeCount::default());
+        let writes = Arc::new(WakeCount::default());
+        let other_writes = Arc::new(WakeCount::default());
+        let confirm_waker = Waker::from(confirms.clone());
+        let write_waker = Waker::from(writes.clone());
+        let other_write_waker = Waker::from(other_writes.clone());
+        let mut confirm_cx = Context::from_waker(&confirm_waker);
+        let mut write_cx = Context::from_waker(&write_waker);
+        let mut other_write_cx = Context::from_waker(&other_write_waker);
+        assert!(confirmation.as_mut().poll(&mut confirm_cx).is_pending());
+        assert!(writing.as_mut().poll(&mut write_cx).is_pending());
+        assert!(other_writing
+            .as_mut()
+            .poll(&mut other_write_cx)
+            .is_pending());
+        assert_eq!(
+            (confirms.count(), writes.count(), other_writes.count()),
+            (0, 0, 0)
+        );
+
+        let complete = || {
+            receipt.complete(Ok(PublishResult {
+                packet_id: Some(1),
+                reason_code: Some(0),
+                properties: None,
+                qos: 1,
+            }))
+        };
+        if confirmation_first {
+            complete();
+            assert_eq!(
+                (confirms.count(), writes.count(), other_writes.count()),
+                (1, 0, 0)
+            );
+            receipt.written(Ok(()));
+        } else {
+            receipt.written(Ok(()));
+            assert_eq!(
+                (confirms.count(), writes.count(), other_writes.count()),
+                (0, 1, 1)
+            );
+            complete();
+        }
+        assert_eq!(
+            (confirms.count(), writes.count(), other_writes.count()),
+            (1, 1, 1)
+        );
+        assert!(matches!(
+            confirmation.as_mut().poll(&mut confirm_cx),
+            Poll::Ready(Ok(_))
+        ));
+        assert!(matches!(
+            writing.as_mut().poll(&mut write_cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            other_writing.as_mut().poll(&mut other_write_cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_failure_wakes_both_milestones_and_preserves_completed_ones() {
+    for completed in [None, Some("confirmation"), Some("write")] {
+        let deadline = Deadline::now() + Duration::from_secs(10);
+        let receipt = Arc::new(Receipt::new(deadline));
+        let mut operation = PublishOperation::new(receipt.clone());
+        let drain = operation.drain_receipt();
+        if completed == Some("confirmation") {
+            receipt.complete(Ok(PublishResult {
+                packet_id: None,
+                reason_code: None,
+                properties: None,
+                qos: 0,
+            }));
+        } else if completed == Some("write") {
+            receipt.written(Ok(()));
+        }
+        let confirms = Arc::new(WakeCount::default());
+        let writes = Arc::new(WakeCount::default());
+        let confirm_waker = Waker::from(confirms.clone());
+        let write_waker = Waker::from(writes.clone());
+        let mut confirm_cx = Context::from_waker(&confirm_waker);
+        let mut write_cx = Context::from_waker(&write_waker);
+        let mut confirmation = Box::pin(operation.wait());
+        let mut writing = Box::pin(drain.drain_through(deadline));
+        assert_eq!(
+            confirmation.as_mut().poll(&mut confirm_cx).is_ready(),
+            completed == Some("confirmation")
+        );
+        assert_eq!(
+            writing.as_mut().poll(&mut write_cx).is_ready(),
+            completed == Some("write")
+        );
+        receipt.fail(MqttClientError::NotConnected);
+        assert_eq!(
+            confirms.count(),
+            usize::from(completed != Some("confirmation"))
+        );
+        assert_eq!(writes.count(), usize::from(completed != Some("write")));
+        // Recreate waits after cancelling the old futures, including those
+        // already polled to completion. The first terminal result stays intact.
+        drop(confirmation);
+        drop(writing);
+        assert_eq!(
+            operation.wait().await.is_ok(),
+            completed == Some("confirmation")
+        );
+        assert_eq!(
+            drain.drain_through(deadline).await.is_ok(),
+            completed == Some("write")
+        );
     }
 }
