@@ -1118,9 +1118,13 @@ struct TrackedWrite {
 
 impl Drop for TrackedWrite {
     fn drop(&mut self) {
-        self.receipt.written(Err(MqttClientError::ConnectionLost {
-            reason: "transport closed before tracked write completed".into(),
-        }));
+        // Completed writes need no fallback error allocation. An interrupted
+        // write still fails its fence when this guard is dropped.
+        if self.receipt.written.get().is_none() {
+            self.receipt.written(Err(MqttClientError::ConnectionLost {
+                reason: "transport closed before tracked write completed".into(),
+            }));
+        }
     }
 }
 
