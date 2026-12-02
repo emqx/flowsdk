@@ -111,7 +111,7 @@ fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(1)
 }
 
-async fn queued_publish_continues(expired: bool) {
+async fn queued_publish_continues(expired: bool, reserved: bool) {
     for version in [4, 5] {
         for qos in [0, 1, 2] {
             let (worker, command_tx, bytes) = worker(version).await;
@@ -128,12 +128,16 @@ async fn queued_publish_continues(expired: bool) {
             } else {
                 deadline()
             };
-            let mut operation = client
-                .try_publish_tracked(
-                    PublishCommand::simple("t", b"body".to_vec(), qos, false),
-                    until,
-                )
-                .unwrap();
+            let command = PublishCommand::simple("t", b"body".to_vec(), qos, false);
+            let mut operation = if reserved {
+                client
+                    .reserve_publish_tracked()
+                    .await
+                    .unwrap()
+                    .send(command, until)
+            } else {
+                client.try_publish_tracked(command, until).unwrap()
+            };
             let drain = operation.drain_receipt();
             if expired {
                 assert!(matches!(
@@ -153,12 +157,18 @@ async fn queued_publish_continues(expired: bool) {
 
 #[tokio::test]
 async fn queued_tracked_publish_survives_dropped_operation() {
-    queued_publish_continues(false).await;
+    queued_publish_continues(false, false).await;
 }
 
 #[tokio::test]
 async fn queued_tracked_publish_survives_expired_confirmation_deadline() {
-    queued_publish_continues(true).await;
+    queued_publish_continues(true, false).await;
+}
+
+#[tokio::test]
+async fn reserved_tracked_publish_survives_dropped_operation_and_expired_deadline() {
+    queued_publish_continues(false, true).await;
+    queued_publish_continues(true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
