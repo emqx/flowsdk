@@ -131,6 +131,12 @@ and reconnect; existing receipts retain their original generation.
 `is_written()` reports successful local write and flush completion. Retain an older
 failed fence when accumulating progress across reconnects so later writes do not
 hide that failure. QoS 1/2 confirmation remains the operation receipt's responsibility.
+Confirmation and write-fence notifications are independent: transport progress
+does not wake a task waiting only for PUBACK/PUBCOMP, and a confirmation does not
+wake drain waiters. A separate shared write notifier is allocated only when a
+drain must wait; inspecting or draining an already completed fence does not
+allocate that notifier. Terminal failure wakes both kinds of pending waiters
+without replacing a milestone that already completed.
 
 Tracked commands use the normal worker queue. A blocked callback can delay their
 admission and transport progress; do not await tracked completion inside a

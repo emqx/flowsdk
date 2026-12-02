@@ -26,7 +26,10 @@ pub(super) struct Receipt {
     pub generation: OnceLock<Arc<()>>,
     pub completion: OnceLock<Completion>,
     pub written: OnceLock<Result<(), MqttClientError>>,
-    changed: Notify,
+    confirmation_changed: Notify,
+    // Streaming publishers normally inspect a completed fence only at close.
+    // Allocate a separate notifier only when a drain actually has to wait.
+    written_changed: OnceLock<Box<Notify>>,
     pub deadline: Deadline,
 }
 
@@ -36,7 +39,8 @@ impl Receipt {
             generation: OnceLock::new(),
             completion: OnceLock::new(),
             written: OnceLock::new(),
-            changed: Notify::new(),
+            confirmation_changed: Notify::new(),
+            written_changed: OnceLock::new(),
             deadline,
         }
     }
@@ -46,17 +50,15 @@ impl Receipt {
     }
 
     pub fn fail(&self, error: MqttClientError) {
-        self.completion.get_or_init(|| Completion {
-            at: Deadline::now(),
-            result: Err(error.clone()),
-        });
-        self.written.get_or_init(|| Err(error));
-        self.changed.notify_waiters();
+        self.complete(Err(error.clone()));
+        self.written(Err(error));
     }
 
     pub fn written(&self, result: Result<(), MqttClientError>) {
         if self.written.set(result).is_ok() {
-            self.changed.notify_waiters();
+            if let Some(changed) = self.written_changed.get() {
+                changed.notify_waiters();
+            }
         }
     }
 
@@ -70,7 +72,7 @@ impl Receipt {
             })
             .is_ok()
         {
-            self.changed.notify_waiters();
+            self.confirmation_changed.notify_waiters();
         }
     }
 }
@@ -120,7 +122,7 @@ impl PublishOperation {
             }
             // Register then recheck to avoid missing a concurrent completion.
             // Already completed receipts never need a notification waiter.
-            let changed = self.receipt.changed.notified();
+            let changed = self.receipt.confirmation_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.receipt.completion.get().is_some() {
@@ -181,7 +183,11 @@ impl PublishDrain {
             if let Some(result) = self.0.written.get() {
                 return result.clone();
             }
-            let changed = self.0.changed.notified();
+            let changed = self
+                .0
+                .written_changed
+                .get_or_init(|| Box::new(Notify::new()))
+                .notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.0.written.get().is_some() {
