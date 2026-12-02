@@ -27,7 +27,7 @@ fn request(qos: u8) -> (TrackedCommand, PublishOperation) {
     ));
     (
         TrackedCommand {
-            command: PublishCommand::simple("out", b"body".to_vec(), qos, false),
+            command: Some(PublishCommand::simple("out", b"body".to_vec(), qos, false)),
             receipt: receipt.clone(),
         },
         PublishOperation::new(receipt),
@@ -181,8 +181,8 @@ async fn closure_during_drain_fails_an_already_admitted_write_fence() {
     for qos in [0, 1, 2] {
         let (mut worker, mut peer) = connected(5, 1024).await;
         let (request, mut operation) = request(qos);
-        worker.admit_tracked(&request).await;
-        assert!(request.receipt.is_admitted());
+        worker.admit_tracked(request).await;
+        assert!(operation.receipt.is_admitted());
         let input = [test_support::publish(5, 1, 0), vec![0xe0, 0]].concat();
         test_support::receive(&mut worker, &input).await;
         assert!(worker.engine.is_connected());
@@ -191,7 +191,7 @@ async fn closure_during_drain_fails_an_already_admitted_write_fence() {
         assert!(matches!(
             operation
                 .drain_receipt()
-                .drain_through(request.receipt.deadline)
+                .drain_through(operation.receipt.deadline)
                 .await,
             Err(MqttClientError::ConnectionLost { .. })
         ));
@@ -212,8 +212,8 @@ async fn intentional_disconnect_preserves_pending_publication_and_disconnect_pac
         for qos in [0, 1, 2] {
             let (mut worker, mut peer) = connected(version, 1024).await;
             let (request, _operation) = request(qos);
-            worker.admit_tracked(&request).await;
-            let mut command = request.command.clone();
+            let mut command = request.command.as_ref().unwrap().clone();
+            worker.admit_tracked(request).await;
             command.packet_id = worker.tracked.keys().next().copied();
             let mut expected = encoded(command, version);
             let disconnect = if version == 5 {
@@ -241,11 +241,13 @@ async fn dropping_or_expiring_wait_during_preparation_does_not_cancel_publish() 
         let (mut worker, mut peer) = connected(5, 1).await;
         worker.engine.send_ping().unwrap();
         let (request, operation) = request(1);
+        let receipt = operation.receipt.clone();
+        let mut command = request.command.as_ref().unwrap().clone();
         let mut operation = Some(operation);
         let drain = operation.as_ref().unwrap().drain_receipt();
-        let mut preparation = Box::pin(worker.admit_tracked(&request));
+        let mut preparation = Box::pin(worker.admit_tracked(request));
         assert!(futures::poll!(preparation.as_mut()).is_pending());
-        assert!(!request.receipt.is_admitted());
+        assert!(!receipt.is_admitted());
         if expire {
             tokio::time::advance(Duration::from_secs(5)).await;
             assert!(
@@ -265,8 +267,7 @@ async fn dropping_or_expiring_wait_during_preparation_does_not_cancel_publish() 
         result.unwrap();
         drop(preparation);
         assert_eq!(ping, [0xc0, 0]);
-        assert!(request.receipt.is_admitted());
-        let mut command = request.command.clone();
+        assert!(receipt.is_admitted());
         command.packet_id = worker.tracked.keys().next().copied();
         let expected = encoded(command, 5);
         let mut output = vec![0; expected.len()];
@@ -297,7 +298,7 @@ async fn preparation_write_failure_rejects_without_registering_publication() {
     drop(peer);
     worker.engine.send_ping().unwrap();
     let (request, mut operation) = request(1);
-    worker.admit_tracked(&request).await;
+    worker.admit_tracked(request).await;
     let error = operation.wait().await.unwrap_err();
     assert!(!error.admitted);
     assert!(matches!(error.error, MqttClientError::NetworkError { .. }));
@@ -306,12 +307,37 @@ async fn preparation_write_failure_rejects_without_registering_publication() {
     assert_eq!(
         operation
             .drain_receipt()
-            .drain_through(request.receipt.deadline)
+            .drain_through(operation.receipt.deadline)
             .await
             .unwrap_err()
             .to_string(),
         error.error.to_string()
     );
+}
+
+#[tokio::test]
+async fn dropping_worker_preparation_fails_the_owned_request() {
+    let (mut worker, _peer) = connected(5, 1).await;
+    worker.engine.send_ping().unwrap();
+    let (request, mut operation) = request(1);
+    let mut preparation = Box::pin(worker.admit_tracked(request));
+    assert!(futures::poll!(preparation.as_mut()).is_pending());
+    drop(preparation);
+
+    let error = operation.wait().await.unwrap_err();
+    assert!(!error.admitted);
+    assert!(matches!(
+        error.error,
+        MqttClientError::OperationCancelled { .. }
+    ));
+    assert!(matches!(
+        operation
+            .drain_receipt()
+            .drain_through(operation.receipt.deadline)
+            .await,
+        Err(MqttClientError::OperationCancelled { .. })
+    ));
+    assert!(worker.tracked.is_empty() && worker.tracked_output.is_empty());
 }
 
 #[tokio::test]
@@ -336,11 +362,12 @@ async fn tracked_preparation_keeps_callback_output_before_its_publication() {
         test_support::receive(&mut worker, &input).await;
         worker.engine.send_ping().unwrap();
         let (request, mut operation) = request(0);
+        let command = request.command.as_ref().unwrap().clone();
         let generation = worker.tracked_generation.clone();
-        let mut preparation = Box::pin(worker.admit_tracked(&request));
+        let mut preparation = Box::pin(worker.admit_tracked(request));
         assert!(futures::poll!(preparation.as_mut()).is_pending());
         second_message.try_recv().unwrap();
-        assert!(!request.receipt.is_admitted());
+        assert!(!operation.receipt.is_admitted());
         let earlier = PublishCommand::simple("earlier", b"callback".to_vec(), 0, false);
         let (response_tx, mut response) = oneshot::channel();
         admissions
@@ -357,7 +384,7 @@ async fn tracked_preparation_keeps_callback_output_before_its_publication() {
         preparation.await;
         operation.wait().await.unwrap();
         assert!(Arc::ptr_eq(
-            request.receipt.generation.get().unwrap(),
+            operation.receipt.generation.get().unwrap(),
             &generation
         ));
         assert!(!operation.drain_receipt().is_written());
@@ -367,7 +394,7 @@ async fn tracked_preparation_keeps_callback_output_before_its_publication() {
         peer.read_exact(&mut preceding).await.unwrap();
         assert_eq!(preceding, expected);
         worker.handle_outgoing().await.unwrap();
-        let expected = encoded(request.command.clone(), version);
+        let expected = encoded(command, version);
         let mut output = vec![0; expected.len()];
         peer.read_exact(&mut output).await.unwrap();
         assert_eq!(output, expected);
@@ -437,7 +464,7 @@ async fn tracked_preparation_adds_io_only_for_preceding_bytes() {
             worker.engine.send_ping().unwrap();
         }
         let (request, operation) = request(0);
-        worker.admit_tracked(&request).await;
+        worker.admit_tracked(request).await;
         let prior = usize::from(preceding);
         assert_eq!(*calls.lock().unwrap(), (prior, prior));
         worker.handle_outgoing().await.unwrap();

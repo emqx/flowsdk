@@ -199,8 +199,14 @@ impl PublishDrain {
 
 #[derive(Debug)]
 pub(super) struct TrackedCommand {
-    pub command: PublishCommand,
+    pub command: Option<PublishCommand>,
     pub receipt: Arc<Receipt>,
+}
+
+impl TrackedCommand {
+    pub fn take_command(&mut self) -> PublishCommand {
+        self.command.take().expect("tracked command consumed once")
+    }
 }
 
 impl Drop for TrackedCommand {
@@ -224,12 +230,7 @@ impl TokioAsyncMqttClient {
         command: PublishCommand,
         deadline: Deadline,
     ) -> Result<PublishOperation, MqttClientError> {
-        let receipt = Arc::new(Receipt::new(deadline));
-        self.command_tx
-            .try_send(TokioClientCommand::PublishTracked(TrackedCommand {
-                command,
-                receipt: receipt.clone(),
-            }))
+        self.try_publish_tracked_recover(command, deadline)
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => MqttClientError::BufferFull {
                     buffer_type: "tracked command queue".into(),
@@ -238,7 +239,36 @@ impl TokioAsyncMqttClient {
                 mpsc::error::TrySendError::Closed(_) => MqttClientError::ChannelClosed {
                     channel: "tracked command queue".into(),
                 },
+            })
+    }
+
+    /// Like [`Self::try_publish_tracked`], but returns the original command if
+    /// the queue is full or closed. Neither error submits the publication, so
+    /// callers can retry without cloning its topic, payload or properties.
+    pub fn try_publish_tracked_recover(
+        &self,
+        command: PublishCommand,
+        deadline: Deadline,
+    ) -> Result<PublishOperation, mpsc::error::TrySendError<PublishCommand>> {
+        let receipt = Arc::new(Receipt::new(deadline));
+        self.command_tx
+            .try_send(TokioClientCommand::PublishTracked(TrackedCommand {
+                command: Some(command),
+                receipt: receipt.clone(),
+            }))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(TokioClientCommand::PublishTracked(
+                    mut request,
+                )) => mpsc::error::TrySendError::Full(request.take_command()),
+                mpsc::error::TrySendError::Closed(TokioClientCommand::PublishTracked(
+                    mut request,
+                )) => mpsc::error::TrySendError::Closed(request.take_command()),
+                _ => unreachable!("only a tracked publish was submitted"),
             })?;
         Ok(PublishOperation::new(receipt))
     }
 }
+
+#[cfg(test)]
+#[path = "tracked_tests.rs"]
+mod tests;

@@ -19,6 +19,7 @@ acknowledgement or local completion; they do not block a runtime thread.
 | QoS 0 `publish_sync` | The engine validated and accepted the publication into its output queue |
 | `publish_with_command_admitted` (all QoS levels) | The engine validated and admitted this publication; no transport write or broker acknowledgement is promised |
 | `try_publish_tracked` | A command entered the worker queue and returned an operation receipt without yielding |
+| `try_publish_tracked_recover` | The same tracked submission, returning the original command on a full or closed queue |
 | `PublishOperation::wait` | Engine admission for QoS 0; PUBACK/PUBCOMP or a broker rejection for QoS 1/2 |
 | `PublishDrain::drain_through` | This operation's initial transport write completed locally; broker delivery is not implied |
 | `puback`, `pubrec`, `pubcomp` | The engine validated the receive stage, queued the acknowledgement, and updated its state |
@@ -52,6 +53,14 @@ without accepting the publication. Successful enqueueing transfers ownership to
 the worker: dropping the operation or timing out a wait does not retract it.
 The absolute `tokio::time::Instant` deadline limits confirmation waiting only;
 the worker may still admit and transmit a queued publication after that deadline.
+
+Use `try_publish_tracked_recover(command, deadline)` to retain ownership on
+submission failure. It returns Tokio's `TrySendError<PublishCommand>`: both
+`Full(command)` and `Closed(command)` contain the original, unsubmitted command
+with its buffers intact. Callers can move it into a later attempt without
+cloning the topic, payload or properties first. The worker also consumes the
+command's buffers when admitting it. The original `try_publish_tracked` keeps
+its `MqttClientError` return type and discards unsubmitted commands on error.
 
 ```rust
 use flowsdk::mqtt_client::commands::PublishCommand;
