@@ -11,8 +11,10 @@ Python bindings for [FlowSDK](https://github.com/emqx/flowsdk), providing both l
 ## Installation
 
 ```bash
-pip install flowsdk
+pip install flowsdk-ffi
 ```
+
+The PyPI distribution is named `flowsdk-ffi`; Python code uses `import flowsdk`.
 
 ## Quick Start
 
