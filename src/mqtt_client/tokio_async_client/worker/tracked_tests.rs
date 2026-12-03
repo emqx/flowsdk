@@ -111,6 +111,145 @@ fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(1)
 }
 
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_pipelines_and_consumes_ack_results_without_duplicate_callbacks() {
+    use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
+    struct Count(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait]
+    impl TokioMqttEventHandler for Count {
+        async fn on_published(&mut self, _: &PublishResult) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    for version in [4, 5] {
+        let (mut worker, tx, _) = worker(version).await;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        worker.event_handler = Box::new(Count(count.clone()));
+        let mut publisher = Qos1Publisher::new(tx, Qos1PublisherConfig::default()).unwrap();
+        let mut ids: Vec<u16> = Vec::new();
+        for _ in 0..3 {
+            publisher
+                .try_publish(PublishCommand::simple("t", vec![1], 1, false))
+                .unwrap();
+            let command = worker.command_rx.recv().await.unwrap();
+            worker.handle_command(command).await;
+            worker.handle_outgoing().await.unwrap();
+            ids.push(*worker.tracked.keys().find(|id| !ids.contains(id)).unwrap());
+        }
+        assert_eq!(
+            worker.tracked.len(),
+            3,
+            "all submissions precede the first ACK"
+        );
+        assert!(
+            worker.tracked_output.is_empty(),
+            "no per-message write fence"
+        );
+        for (index, id) in ids.into_iter().enumerate() {
+            test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+            publisher
+                .drain_acked(index as u64 + 1, deadline())
+                .await
+                .unwrap();
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The general tracked API retains its public completion callback.
+        let (command, mut operation) = request(1, deadline());
+        worker.admit_tracked(command).await;
+        worker.handle_outgoing().await.unwrap();
+        let id = *worker.tracked.keys().next().unwrap();
+        test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+        operation.wait().await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_negative_ack_and_worker_abort_are_terminal_and_scoped() {
+    use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
+    let (mut worker, tx, _) = worker(5).await;
+    let mut rejected = Qos1Publisher::new(tx.clone(), Qos1PublisherConfig::default()).unwrap();
+    let mut other = Qos1Publisher::new(tx, Qos1PublisherConfig::default()).unwrap();
+    let mut ids: Vec<u16> = Vec::new();
+    for publisher in [&mut rejected, &mut other] {
+        publisher
+            .try_publish(PublishCommand::simple("t", vec![1], 1, false))
+            .unwrap();
+        let command = worker.command_rx.recv().await.unwrap();
+        worker.handle_command(command).await;
+        worker.handle_outgoing().await.unwrap();
+        ids.push(*worker.tracked.keys().find(|id| !ids.contains(id)).unwrap());
+    }
+    let id = ids[0];
+    test_support::receive(&mut worker, &[0x40, 4, (id >> 8) as u8, id as u8, 0x87, 0]).await;
+    assert!(matches!(
+        rejected.status().failed().await.error,
+        MqttClientError::PublishFailed {
+            reason_code: 0x87,
+            ..
+        }
+    ));
+    assert!(rejected.drain_acked(1, deadline()).await.is_err());
+    assert!(other.status().failure().is_none());
+    let id = ids[1];
+    test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+    other.drain_acked(1, deadline()).await.unwrap();
+    other
+        .try_publish(PublishCommand::simple("t", vec![2], 1, false))
+        .unwrap();
+    let command = worker.command_rx.recv().await.unwrap();
+    worker.handle_command(command).await;
+    drop(worker);
+    assert_eq!(other.status().failed().await.sequence, 2);
+    other.drain_acked(1, deadline()).await.unwrap();
+    assert!(other.drain_acked(2, deadline()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_receive_maximum_uses_engine_backpressure_without_losing_work() {
+    use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
+    let (mut worker, tx) = test_support::connected_worker(
+        MqttClientOptions::builder()
+            .mqtt_version(5)
+            .receive_maximum(1)
+            .keep_alive(0)
+            .build(),
+        Box::new(Handler),
+        TokioAsyncClientConfig::default(),
+    )
+    .await;
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    worker.stream = Some(Box::new(Wire {
+        bytes: bytes.clone(),
+        limit: usize::MAX,
+        write_gate: None,
+        flush_gate: None,
+    }));
+    let mut publisher = Qos1Publisher::new(tx, Qos1PublisherConfig::default()).unwrap();
+    let mut ids: Vec<u16> = Vec::new();
+    for _ in 0..2 {
+        publisher
+            .try_publish(PublishCommand::simple("t", vec![1], 1, false))
+            .unwrap();
+        let command = worker.command_rx.recv().await.unwrap();
+        worker.handle_command(command).await;
+        worker.handle_outgoing().await.unwrap();
+        ids.push(*worker.tracked.keys().find(|id| !ids.contains(id)).unwrap());
+    }
+    let first_bytes = bytes.lock().unwrap().len();
+    assert_eq!(worker.tracked.len(), 2);
+    let id = ids[0];
+    test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+    worker.handle_outgoing().await.unwrap();
+    assert!(
+        bytes.lock().unwrap().len() > first_bytes,
+        "second PUBLISH waits for quota"
+    );
+    let id = ids[1];
+    test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+    publisher.drain_acked(2, deadline()).await.unwrap();
+}
+
 fn cached_request(qos: u8) -> (TrackedCommand, PublishOperation) {
     let receipt = Arc::new(Receipt::new_qos0(deadline()));
     (
@@ -1064,6 +1203,75 @@ async fn disabling_reconnect_while_connected_preserves_pending_receipts() {
         ];
         test_support::receive(&mut worker, &ack).await;
         assert!(operation.wait().await.unwrap().is_success());
+        assert!(worker.tracked.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_survives_resumed_session_and_fails_when_v5_session_is_lost() {
+    use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
+    for resumed in [true, false] {
+        let (mut worker, tx) = test_support::connected_worker(
+            MqttClientOptions::builder()
+                .mqtt_version(5)
+                .clean_start(false)
+                .session_expiry_interval(3600)
+                .keep_alive(0)
+                .build(),
+            Box::new(Handler),
+            TokioAsyncClientConfig::default(),
+        )
+        .await;
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        worker.stream = Some(Box::new(Wire {
+            bytes: bytes.clone(),
+            limit: usize::MAX,
+            write_gate: None,
+            flush_gate: None,
+        }));
+        worker
+            .handle_command(TokioClientCommand::SetAutoReconnect { enabled: true })
+            .await;
+        let mut publisher = Qos1Publisher::new(tx, Qos1PublisherConfig::default()).unwrap();
+        publisher
+            .try_publish(PublishCommand::simple("t", b"replay".to_vec(), 1, false))
+            .unwrap();
+        let command = worker.command_rx.recv().await.unwrap();
+        worker.handle_command(command).await;
+        worker.handle_outgoing().await.unwrap();
+        let id = *worker.tracked.keys().next().unwrap();
+        worker.record_connection_lost(None);
+        assert!(publisher.status().failure().is_none());
+        let (response_tx, response_rx) = oneshot::channel();
+        worker
+            .handle_command(TokioClientCommand::ConnectSync { response_tx })
+            .await;
+        worker.connecting = None;
+        worker
+            .transport_connected(Ok(Box::new(Wire {
+                bytes: bytes.clone(),
+                limit: usize::MAX,
+                write_gate: None,
+                flush_gate: None,
+            })))
+            .await;
+        worker.handle_outgoing().await.unwrap();
+        bytes.lock().unwrap().clear();
+        test_support::receive(&mut worker, &[0x20, 3, u8::from(resumed), 0, 0]).await;
+        response_rx.await.unwrap().unwrap();
+        worker.handle_outgoing().await.unwrap();
+        if resumed {
+            assert_eq!(bytes.lock().unwrap()[0], 0x3a, "replayed QoS 1 keeps DUP");
+            assert!(publisher.status().failure().is_none());
+            test_support::receive(&mut worker, &[0x40, 2, (id >> 8) as u8, id as u8]).await;
+            publisher.drain_acked(1, deadline()).await.unwrap();
+        } else {
+            assert!(matches!(
+                publisher.status().failed().await.error,
+                MqttClientError::SessionExpired
+            ));
+            assert!(publisher.drain_acked(1, deadline()).await.is_err());
+        }
         assert!(worker.tracked.is_empty());
     }
 }

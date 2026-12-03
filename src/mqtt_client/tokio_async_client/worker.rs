@@ -371,7 +371,7 @@ impl Pending {
 pub(super) struct TokioClientWorker {
     tracked_generation: std::sync::Arc<super::qos0::WriteProgress>,
     qos0_sequence: u64,
-    tracked: HashMap<u16, std::sync::Arc<super::tracked::Receipt>>,
+    tracked: HashMap<u16, TrackedCompletion>,
     tracked_output: std::collections::VecDeque<TrackedWrite>,
     pub(super) engine: MqttEngine,
     pub(super) stream: Option<BoxedTransport>,
@@ -585,9 +585,33 @@ impl TokioClientWorker {
                     );
                 }
                 MqttEvent::Published(result) => {
-                    if let Some(receipt) = result.packet_id.and_then(|id| self.tracked.remove(&id))
-                    {
-                        receipt.complete(Ok(result.clone()));
+                    match result.packet_id.and_then(|id| self.tracked.remove(&id)) {
+                        Some(TrackedCompletion::Qos1(token)) => {
+                            let outcome = if result.is_success() {
+                                Ok(())
+                            } else {
+                                Err(MqttClientError::PublishFailed {
+                                    packet_id: result.packet_id,
+                                    reason_code: result.reason_code.unwrap_or(0x80),
+                                    reason_string: result.properties.as_ref().and_then(
+                                        |properties| {
+                                            properties.iter().find_map(|property| match property {
+                                                Property::ReasonString(reason) => {
+                                                    Some(reason.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                        },
+                                    ),
+                                })
+                            };
+                            token.complete(outcome);
+                            continue;
+                        }
+                        Some(TrackedCompletion::Operation(receipt)) => {
+                            receipt.complete(Ok(result.clone()));
+                        }
+                        None => {}
                     }
                     if let Some(tx) = result
                         .packet_id
@@ -632,9 +656,15 @@ impl TokioClientWorker {
                     match operation {
                         OperationKind::Connect => self.pending.fail_connect(&error),
                         OperationKind::Publish => {
-                            if let Some(receipt) = packet_id.and_then(|id| self.tracked.remove(&id))
-                            {
-                                receipt.complete(Err(error.clone()));
+                            match packet_id.and_then(|id| self.tracked.remove(&id)) {
+                                Some(TrackedCompletion::Qos1(token)) => {
+                                    token.complete(Err(error));
+                                    continue;
+                                }
+                                Some(TrackedCompletion::Operation(receipt)) => {
+                                    receipt.complete(Err(error.clone()));
+                                }
+                                None => {}
                             }
                             if let Some(tx) =
                                 packet_id.and_then(|id| self.pending.publish.remove(&id))
@@ -856,6 +886,21 @@ impl TokioClientWorker {
 
     async fn handle_command(&mut self, command: TokioClientCommand) {
         let result = match command {
+            TokioClientCommand::PublishQos1(request) => {
+                let result = match request.token.failure() {
+                    Some(error) => Err(error),
+                    None => self.publish(request.command),
+                };
+                match result {
+                    Ok(Some(id)) => {
+                        self.tracked
+                            .insert(id, TrackedCompletion::Qos1(request.token));
+                    }
+                    Ok(None) => unreachable!("QoS 1 publisher validates QoS before submission"),
+                    Err(error) => request.token.complete(Err(error)),
+                }
+                Ok(())
+            }
             TokioClientCommand::PublishTracked(request) => {
                 self.admit_tracked(request).await;
                 Ok(())
@@ -1120,6 +1165,11 @@ struct TrackedWrite {
     receipt: WriteReceipt,
 }
 
+enum TrackedCompletion {
+    Operation(std::sync::Arc<super::tracked::Receipt>),
+    Qos1(super::qos1::AckToken),
+}
+
 enum WriteReceipt {
     Tracked(std::sync::Arc<super::tracked::Receipt>),
     Qos0(super::qos0::Qos0Fence),
@@ -1155,11 +1205,9 @@ impl Drop for TrackedWrite {
 
 impl Drop for TokioClientWorker {
     fn drop(&mut self) {
-        for receipt in self.tracked.values() {
-            receipt.fail(MqttClientError::OperationCancelled {
-                operation: "publish worker stopped".into(),
-            });
-        }
+        self.fail_tracked(&MqttClientError::OperationCancelled {
+            operation: "publish worker stopped".into(),
+        });
     }
 }
 
@@ -1221,7 +1269,8 @@ impl TokioClientWorker {
                         .set(self.tracked_generation.clone())
                         .unwrap();
                     if let Some(id) = packet_id {
-                        self.tracked.insert(id, request.receipt.clone());
+                        self.tracked
+                            .insert(id, TrackedCompletion::Operation(request.receipt.clone()));
                     }
                     let receipt = if request.receipt.pooled_qos0 {
                         self.qos0_sequence += 1;
@@ -1254,7 +1303,10 @@ impl TokioClientWorker {
 
     fn fail_tracked(&mut self, error: &MqttClientError) {
         for (_, receipt) in self.tracked.drain() {
-            receipt.fail(error.clone());
+            match receipt {
+                TrackedCompletion::Operation(receipt) => receipt.fail(error.clone()),
+                TrackedCompletion::Qos1(token) => token.complete(Err(error.clone())),
+            }
         }
     }
 }
