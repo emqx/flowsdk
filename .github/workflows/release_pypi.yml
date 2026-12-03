@@ -1,8 +1,23 @@
 name: Publish to PyPI
+run-name: >-
+  Publish to PyPI from ${{ inputs.release_ref || github.ref_name }}
+  ${{ inputs.dry_run && '(dry run)' || '' }}
 permissions:
   contents: read
 
 on:
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: 'Branch, tag, or SHA to build (defaults to the selected workflow branch)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Build and test wheels without publishing to PyPI'
+        required: true
+        default: true
+        type: boolean
   release:
     types: [published]
 
@@ -11,11 +26,14 @@ jobs:
     name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref || github.ref }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -41,9 +59,11 @@ jobs:
         with:
           name: cibw-wheels-${{ matrix.os }}-${{ strategy.job-index }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
   upload_pypi:
     needs: [build_wheels]
+    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
     runs-on: ubuntu-latest
     environment:
       name: pypi
