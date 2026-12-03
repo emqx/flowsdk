@@ -1952,3 +1952,45 @@ See `src/mqtt_client/raw_packet/malformed.rs` for complete list.
 
 ---
 
+
+## QoS 1 publishing without per-message receipts
+
+`client.qos1_publisher(Qos1PublisherConfig)` creates a single-producer publisher
+with one bounded completion ring. Defaults are 64 pending messages and 64 MiB of
+logical commands (topic, payload and properties; the same charge as
+`PublishAdmissionConfig`). These limits include queued and admitted publications,
+but exclude spare capacity, shared backing allocations and encoded frames. The
+worker's existing engine limits remain in effect. Publishers share the normal
+client command queue; this API adds neither a queue nor a worker task.
+
+Call `try_publish(command)` for individual QoS 1 commands. Success returns a
+monotonically increasing sequence and transfers ownership to the worker queue;
+it is not engine admission or broker confirmation. `Qos1SubmitError::Full` and
+`Rejected` return the unsubmitted command. On `Full`, `reserve(&command).await`
+waits for queue/window capacity without submitting; its permit's `send(command)`
+submits synchronously. Canceling/dropping a reservation does not publish. A
+replacement command must fit the reserved byte charge. Keep permits short-lived.
+
+Retain `publisher.status()` and await its `failed()` future once for background
+failure monitoring. It wakes only on the first terminal failure, including local
+engine rejection, negative PUBACK, session expiration or worker termination.
+Failures are sticky and scoped to the publisher. A single failure makes unresolved
+drains fail conservatively; successful prefixes remain successful. This API
+consumes its own `Published`/publish `OperationFailed` results without duplicating
+`on_published`/`on_error` callbacks. Connection-wide events are unchanged.
+
+Use `drain_acked(publisher.last_sequence(), deadline).await` at graceful-stop or
+checkpoint boundaries. Success confirms a contiguous prefix of successful PUBACKs;
+ACKs arriving out of order cannot skip a hole. A later sequence is outside the
+drain. Timeout cancels only the wait and a later drain can still succeed. The API
+has no per-message timeout: capacity bounds outstanding work, and the application
+sets reservation/drain deadlines. Successful ACKs wake capacity/drain waiters,
+not the persistent failure observer.
+
+Protocol packet IDs, payload retention and resumed-session replay still belong to
+the SDK. Dropping the publisher or canceling a drain does not retract accepted
+messages. Handle terminal failure as loss/uncertainty of already-owned work;
+blindly resubmitting may duplicate output. This is not a persistent outbox and
+process failure can lose accepted, unconfirmed messages. Applications checkpointing
+without storing SDK inflight state must successfully drain before committing a
+checkpoint that omits those payloads.
