@@ -31,6 +31,8 @@ use super::error::MqttClientError;
 use super::opts::MqttClientOptions;
 
 mod admission;
+mod qos0;
+pub use qos0::{Qos0PublishPermit, Qos0Publisher};
 mod tracked;
 pub use tracked::{PublishDrain, PublishOperation, TrackedPublishError, TrackedPublishPermit};
 mod worker;

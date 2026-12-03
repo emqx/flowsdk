@@ -111,6 +111,186 @@ fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(1)
 }
 
+fn cached_request(qos: u8) -> (TrackedCommand, PublishOperation) {
+    let receipt = Arc::new(Receipt::new_qos0(deadline()));
+    (
+        TrackedCommand {
+            command: Some(PublishCommand::simple("t", b"body".to_vec(), qos, false)),
+            receipt: receipt.clone(),
+        },
+        PublishOperation::new(receipt),
+    )
+}
+
+#[tokio::test]
+async fn cached_qos0_preserves_written_prefix_after_partial_failure_and_reconnect() {
+    for version in [4, 5] {
+        let (mut worker, _tx, bytes) = worker(version).await;
+        let (request, mut first) = cached_request(0);
+        worker.admit_tracked(request).await;
+        first.wait().await.unwrap();
+        let first = first.drain_receipt();
+        assert!(bytes.lock().unwrap().is_empty());
+        assert!(!first.is_written());
+        worker.handle_outgoing().await.unwrap();
+        let (request, mut second) = cached_request(0);
+        worker.admit_tracked(request).await;
+        second.wait().await.unwrap();
+        let second = second.drain_receipt();
+        assert!(first.same_connection(&second));
+        let partial = Arc::new(Mutex::new(Vec::new()));
+        worker.stream = Some(Box::new(Wire {
+            bytes: partial.clone(),
+            limit: 2,
+            write_gate: None,
+            flush_gate: None,
+        }));
+        let error = worker.handle_outgoing().await.unwrap_err();
+        assert_eq!(partial.lock().unwrap().len(), 2);
+        worker.transport_failed(error).await;
+        first.drain_through(deadline()).await.unwrap();
+        assert!(second.drain_through(deadline()).await.is_err());
+        worker.engine.reset_for_new_transport();
+        worker.engine.connect().unwrap();
+        worker.engine.take_outgoing();
+        worker.stream = Some(Box::new(Wire {
+            bytes: bytes.clone(),
+            limit: usize::MAX,
+            write_gate: None,
+            flush_gate: None,
+        }));
+        let connack: &[u8] = if version == 5 {
+            &[0x20, 3, 0, 0, 0]
+        } else {
+            &[0x20, 2, 0, 0]
+        };
+        test_support::receive(&mut worker, connack).await;
+        assert!(
+            worker.engine.take_outgoing().is_empty(),
+            "QoS 0 must not replay"
+        );
+        let (request, mut third) = cached_request(0);
+        worker.admit_tracked(request).await;
+        third.wait().await.unwrap();
+        let third = third.drain_receipt();
+        assert!(!first.same_connection(&third));
+        worker.handle_outgoing().await.unwrap();
+        third.drain_through(deadline()).await.unwrap();
+        assert!(
+            second.drain_through(deadline()).await.is_err(),
+            "new progress cannot clear old failure"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_qos0_flush_and_worker_abort_complete_cloned_fences() {
+    for outcome in ["success", "error", "abort"] {
+        let (mut worker, _tx, bytes) = worker(5).await;
+        let (flush_tx, flush_rx) = oneshot::channel();
+        worker.stream = Some(Box::new(Wire {
+            bytes: bytes.clone(),
+            limit: usize::MAX,
+            write_gate: None,
+            flush_gate: Some(flush_rx),
+        }));
+        let (request, mut operation) = cached_request(0);
+        worker.admit_tracked(request).await;
+        operation.wait().await.unwrap();
+        let drain = operation.drain_receipt();
+        let cloned = drain.clone();
+        let mut outgoing = Box::pin(worker.handle_outgoing());
+        assert!(futures::poll!(outgoing.as_mut()).is_pending());
+        assert!(bytes.lock().unwrap().ends_with(b"body"));
+        assert!(!drain.is_written());
+        let mut waiting = Box::pin(cloned.drain_through(deadline()));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        match outcome {
+            "success" => {
+                flush_tx.send(Ok(())).unwrap();
+                outgoing.await.unwrap();
+            }
+            "error" => {
+                flush_tx
+                    .send(Err(io::ErrorKind::BrokenPipe.into()))
+                    .unwrap();
+                assert!(outgoing.await.is_err());
+            }
+            _ => {
+                drop(outgoing);
+                drop(worker);
+            }
+        }
+        assert_eq!(waiting.await.is_ok(), outcome == "success");
+        assert_eq!(drain.is_written(), outcome == "success");
+        // A transport failure cannot rewrite an already recorded admission.
+        operation.wait().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cached_qos0_rejects_nonzero_qos_without_writing() {
+    let (mut worker, _tx, bytes) = worker(5).await;
+    for qos in [1, 2] {
+        let (request, mut operation) = cached_request(qos);
+        worker.admit_tracked(request).await;
+        let error = operation.wait().await.unwrap_err();
+        assert!(!error.admitted);
+        assert!(matches!(
+            error.error,
+            MqttClientError::InvalidConfiguration { .. }
+        ));
+        assert!(operation
+            .drain_receipt()
+            .drain_through(deadline())
+            .await
+            .is_err());
+    }
+    worker.handle_outgoing().await.unwrap();
+    assert!(bytes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cached_qos0_queued_operations_survive_timeout_and_dropped_handles() {
+    for expired in [false, true] {
+        for reserved in [false, true] {
+            let (worker, command_tx, bytes) = worker(5).await;
+            let config = worker.config.clone();
+            let client = TokioAsyncMqttClient {
+                command_tx,
+                admission_tx: mpsc::channel(1).0,
+                admission_budget: None,
+                _config: config,
+                worker: tokio::spawn(worker.run()),
+            };
+            let mut publisher = client.qos0_publisher();
+            let until = if expired {
+                tokio::time::Instant::now()
+            } else {
+                deadline()
+            };
+            let command = PublishCommand::simple("t", b"body".to_vec(), 0, false);
+            let mut operation = if reserved {
+                publisher.reserve().await.unwrap().send(command, until)
+            } else {
+                publisher.try_publish(command, until).unwrap()
+            };
+            let drain = operation.drain_receipt();
+            if expired {
+                assert!(matches!(
+                    operation.wait().await.unwrap_err().error,
+                    MqttClientError::OperationTimeout { .. }
+                ));
+            }
+            drop(operation);
+            drop(publisher);
+            drain.drain_through(deadline()).await.unwrap();
+            assert!(bytes.lock().unwrap().ends_with(b"body"));
+            client.shutdown().await.unwrap();
+        }
+    }
+}
+
 async fn queued_publish_continues(expired: bool, reserved: bool) {
     for version in [4, 5] {
         for qos in [0, 1, 2] {

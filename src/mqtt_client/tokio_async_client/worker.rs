@@ -369,7 +369,8 @@ impl Pending {
 }
 
 pub(super) struct TokioClientWorker {
-    tracked_generation: std::sync::Arc<()>,
+    tracked_generation: std::sync::Arc<super::qos0::WriteProgress>,
+    qos0_sequence: u64,
     tracked: HashMap<u16, std::sync::Arc<super::tracked::Receipt>>,
     tracked_output: std::collections::VecDeque<TrackedWrite>,
     pub(super) engine: MqttEngine,
@@ -396,7 +397,8 @@ impl TokioClientWorker {
         config: TokioAsyncClientConfig,
     ) -> Self {
         Self {
-            tracked_generation: std::sync::Arc::new(()),
+            tracked_generation: std::sync::Arc::default(),
+            qos0_sequence: 0,
             tracked: HashMap::new(),
             tracked_output: std::collections::VecDeque::new(),
             engine: MqttEngine::new(options),
@@ -525,7 +527,8 @@ impl TokioClientWorker {
                 }
                 self.stream = Some(transport);
                 // Explicit disconnect/reconnect does not pass through connection loss.
-                self.tracked_generation = std::sync::Arc::new(());
+                self.tracked_generation = std::sync::Arc::default();
+                self.qos0_sequence = 0;
                 self.engine.reset_for_new_transport();
                 self.engine.connect()
             }
@@ -1065,7 +1068,8 @@ impl TokioClientWorker {
     }
 
     fn record_connection_lost(&mut self, reason: Option<u8>) -> Option<[TokioMqttEvent; 2]> {
-        self.tracked_generation = std::sync::Arc::new(());
+        self.tracked_generation = std::sync::Arc::default();
+        self.qos0_sequence = 0;
         // Encoded QoS 0 never enters the engine replay queue. Old write fences
         // fail permanently; QoS 1/2 remain owned by the engine's session state.
         self.tracked_output.clear();
@@ -1113,14 +1117,35 @@ fn admit_request(
 
 struct TrackedWrite {
     bytes: Vec<u8>,
-    receipt: std::sync::Arc<super::tracked::Receipt>,
+    receipt: WriteReceipt,
+}
+
+enum WriteReceipt {
+    Tracked(std::sync::Arc<super::tracked::Receipt>),
+    Qos0(super::qos0::Qos0Fence),
+}
+
+impl WriteReceipt {
+    fn written(&self, result: Result<(), MqttClientError>) {
+        match self {
+            Self::Tracked(receipt) => receipt.written(result),
+            Self::Qos0(fence) => fence.finish(result),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Tracked(receipt) => receipt.written.get().is_some(),
+            Self::Qos0(fence) => fence.result().is_some(),
+        }
+    }
 }
 
 impl Drop for TrackedWrite {
     fn drop(&mut self) {
         // Completed writes need no fallback error allocation. An interrupted
         // write still fails its fence when this guard is dropped.
-        if self.receipt.written.get().is_none() {
+        if !self.receipt.is_complete() {
             self.receipt.written(Err(MqttClientError::ConnectionLost {
                 reason: "transport closed before tracked write completed".into(),
             }));
@@ -1154,6 +1179,22 @@ impl TokioClientWorker {
     }
 
     async fn admit_tracked(&mut self, mut request: super::tracked::TrackedCommand) {
+        if request.receipt.pooled_qos0 {
+            if request.command.as_ref().expect("owned tracked command").qos != 0 {
+                request.receipt.fail(MqttClientError::InvalidConfiguration {
+                    field: "qos".into(),
+                    reason: "Qos0Publisher accepts only QoS 0 publications".into(),
+                });
+                return;
+            }
+            if self.qos0_sequence == u64::MAX {
+                request.receipt.fail(MqttClientError::InvalidConfiguration {
+                    field: "qos0_sequence".into(),
+                    reason: "QoS 0 write sequence exhausted; create a new client".into(),
+                });
+                return;
+            }
+        }
         if let Err(error) = self.check_tracked_admission() {
             request.receipt.fail(error);
             return;
@@ -1182,10 +1223,18 @@ impl TokioClientWorker {
                     if let Some(id) = packet_id {
                         self.tracked.insert(id, request.receipt.clone());
                     }
-                    self.tracked_output.push_back(TrackedWrite {
-                        bytes,
-                        receipt: request.receipt.clone(),
-                    });
+                    let receipt = if request.receipt.pooled_qos0 {
+                        self.qos0_sequence += 1;
+                        request.receipt.set_qos0_sequence(self.qos0_sequence);
+                        WriteReceipt::Qos0(super::qos0::Qos0Fence {
+                            generation: self.tracked_generation.clone(),
+                            sequence: self.qos0_sequence,
+                        })
+                    } else {
+                        WriteReceipt::Tracked(request.receipt.clone())
+                    };
+                    self.tracked_output
+                        .push_back(TrackedWrite { bytes, receipt });
                     if packet_id.is_none() {
                         request.receipt.complete(Ok(PublishResult {
                             packet_id: None,

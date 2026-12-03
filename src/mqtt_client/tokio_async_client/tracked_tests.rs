@@ -40,6 +40,127 @@ fn command() -> PublishCommand {
     command
 }
 
+fn admit_cached(fixture: &mut Fixture, generation: &Arc<WriteProgress>, sequence: u64) {
+    let TokioClientCommand::PublishTracked(mut request) = fixture.commands.try_recv().unwrap()
+    else {
+        panic!("expected tracked command");
+    };
+    assert!(request.receipt.pooled_qos0);
+    assert_eq!(request.take_command().qos, 0);
+    request.receipt.generation.set(generation.clone()).unwrap();
+    request.receipt.set_qos0_sequence(sequence);
+    request.receipt.complete(Ok(PublishResult {
+        packet_id: None,
+        reason_code: None,
+        properties: None,
+        qos: 0,
+    }));
+}
+
+#[tokio::test]
+async fn qos0_cache_reuses_receipts_without_retargeting_operations_or_old_fences() {
+    let mut fixture = Fixture::new();
+    let mut publisher = fixture.client.qos0_publisher();
+    let deadline = Deadline::now() + Duration::from_secs(5);
+    let generation = Arc::default();
+    let mut first = publisher.try_publish(command(), deadline).unwrap();
+    let address = Arc::as_ptr(&first.receipt);
+    admit_cached(&mut fixture, &generation, 1);
+    first.wait().await.unwrap();
+    let first_drain = first.drain_receipt();
+    let second = publisher.try_publish(command(), deadline).unwrap();
+    assert_ne!(Arc::as_ptr(&second.receipt), address);
+    admit_cached(&mut fixture, &generation, 2);
+    // Both cached operations are retained: the third must spill, not overwrite.
+    let third = publisher.try_publish(command(), deadline).unwrap();
+    assert_ne!(Arc::as_ptr(&third.receipt), address);
+    assert_ne!(Arc::as_ptr(&third.receipt), Arc::as_ptr(&second.receipt));
+    admit_cached(&mut fixture, &generation, 3);
+    drop(first);
+    let mut fourth = publisher.try_publish(command(), deadline).unwrap();
+    assert_eq!(Arc::as_ptr(&fourth.receipt), address);
+    assert!(fourth.receipt.completion.get().is_none());
+    admit_cached(&mut fixture, &generation, 4);
+    fourth.wait().await.unwrap();
+    let fourth_drain = fourth.drain_receipt();
+    Qos0Fence {
+        generation: generation.clone(),
+        sequence: 1,
+    }
+    .finish(Ok(()));
+    assert!(first_drain.is_written());
+    assert!(!fourth_drain.is_written());
+    Qos0Fence {
+        generation,
+        sequence: 2,
+    }
+    .finish(Err(MqttClientError::NotConnected));
+    first_drain.drain_through(deadline).await.unwrap();
+    assert!(fourth_drain.drain_through(deadline).await.is_err());
+    assert_eq!(second.receipt.qos0_sequence.load(Ordering::Acquire), 2);
+    assert_eq!(third.receipt.qos0_sequence.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test]
+async fn qos0_early_drain_follows_admission_and_keeps_its_slot_alive() {
+    let mut fixture = Fixture::new();
+    let mut publisher = fixture.client.qos0_publisher();
+    let deadline = Deadline::now() + Duration::from_secs(5);
+    let operation = publisher.try_publish(command(), deadline).unwrap();
+    let address = Arc::as_ptr(&operation.receipt);
+    let early = operation.drain_receipt();
+    drop(operation);
+    let mut waiting = Box::pin(early.drain_through(deadline));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let generation = Arc::default();
+    admit_cached(&mut fixture, &generation, 1);
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    let second = publisher.try_publish(command(), deadline).unwrap();
+    assert_ne!(Arc::as_ptr(&second.receipt), address);
+    Qos0Fence {
+        generation,
+        sequence: 1,
+    }
+    .finish(Ok(()));
+    waiting.await.unwrap();
+    drop(early);
+    drop(fixture.commands.try_recv().unwrap());
+    let third = publisher.try_publish(command(), deadline).unwrap();
+    assert_eq!(Arc::as_ptr(&third.receipt), address);
+}
+
+#[tokio::test]
+async fn qos0_reservation_preserves_ownership_cancellation_and_queue_closure() {
+    let mut fixture = Fixture::new();
+    let mut publisher = fixture.client.qos0_publisher();
+    let deadline = Deadline::now() + Duration::from_secs(5);
+    let _first = publisher.try_publish(command(), deadline).unwrap();
+    let original = command();
+    let addresses = buffers(&original);
+    let Err(mpsc::error::TrySendError::Full(recovered)) = publisher.try_publish(original, deadline)
+    else {
+        panic!("queue is full");
+    };
+    assert_eq!(buffers(&recovered), addresses);
+    {
+        let mut waiting = Box::pin(publisher.reserve());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+    }
+    drop(fixture.commands.try_recv().unwrap());
+    drop(publisher.reserve().await.unwrap());
+    let permit = publisher.reserve().await.unwrap();
+    fixture.commands.close();
+    let mut operation = permit.send(recovered, deadline);
+    let drain = operation.drain_receipt();
+    assert!(operation.wait().await.is_err());
+    assert!(drain.drain_through(deadline).await.is_err());
+    assert!(fixture.commands.recv().await.is_none());
+    assert!(matches!(
+        publisher.try_publish(command(), deadline),
+        Err(mpsc::error::TrySendError::Closed(_))
+    ));
+}
+
 fn buffers(command: &PublishCommand) -> [usize; 4] {
     let Property::UserProperty(key, value) = &command.properties[0] else {
         panic!("expected user property");
