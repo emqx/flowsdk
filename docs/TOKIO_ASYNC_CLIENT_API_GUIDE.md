@@ -142,6 +142,40 @@ Tracked commands use the normal worker queue. A blocked callback can delay their
 admission and transport progress; do not await tracked completion inside a
 callback. The existing callback-safe admission API retains its dedicated queue.
 
+### Reusable QoS 0 publisher
+
+`client.qos0_publisher()` creates a `Qos0Publisher` with two cached admission
+receipts. Keep one publisher per sequential producer. Its
+`try_publish(command, deadline)` returns the same `PublishOperation` and owned
+`TrySendError<PublishCommand>` outcomes as `try_publish_tracked_recover`.
+`publisher.reserve().await` reserves a normal command-queue slot; its synchronous
+`send(command, deadline)` returns the operation without yielding. Apply the same
+absolute deadline to reservation and confirmation, and recheck it before sending
+if the application forbids submission after that deadline.
+
+The cache resets a receipt only when it has exclusive ownership. Retained
+operations, queued commands, and drain handles obtained before admission prevent
+reuse of their slots. If both slots remain referenced, publication uses an
+independent receipt. Thus the cache has a fixed size without imposing a new
+outstanding-operation limit or polling for slot reclamation. It does not bound
+completed handles retained by the application.
+
+After successful admission, `operation.drain_receipt()` returns a compact
+connection-generation/sequence fence. The worker advances a shared consecutive
+write prefix only after full write and flush. These fences do not retain admission
+receipts, so a sink can retain its last fence while reusing its publisher's slots.
+A drain obtained before admission also works, but retains its original receipt
+until dropped. It receives one notification at admission to follow the shared
+write progress. A shared write notifier is allocated only if a drain needs to wait.
+
+All tracked QoS 0 guarantees remain: success means engine admission; dropping or
+timing out an operation does not retract publication; write/flush failure remains
+visible; successful old prefixes survive later failure; new transport generations
+cannot erase old failures; QoS 0 is never replayed. The worker rejects nonzero-QoS
+commands with `InvalidConfiguration` without publication. Use the existing tracked
+API for QoS 1/2. This publisher still submits one command and confirms one
+publication at a time; it is not the batch admission API.
+
 ### Configuration precedence and reconnect
 
 - Async `receive_maximum` configures the incoming limit advertised in CONNECT.

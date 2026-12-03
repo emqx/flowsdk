@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Opt-in operation receipts. Enqueueing transfers publication ownership to the worker.
+use super::qos0::{Qos0Fence, WriteProgress};
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Notify;
 use tokio::time::Instant as Deadline;
@@ -23,7 +25,7 @@ pub(super) struct Completion {
 pub(super) struct Receipt {
     // Only the worker publishes these immutable milestones. Waiters never
     // change the request or contend with admission over mutable receipt state.
-    pub generation: OnceLock<Arc<()>>,
+    pub generation: OnceLock<Arc<WriteProgress>>,
     pub completion: OnceLock<Completion>,
     pub written: OnceLock<Result<(), MqttClientError>>,
     confirmation_changed: Notify,
@@ -31,6 +33,8 @@ pub(super) struct Receipt {
     // Allocate a separate notifier only when a drain actually has to wait.
     written_changed: OnceLock<Box<Notify>>,
     pub deadline: Deadline,
+    pub pooled_qos0: bool,
+    pub qos0_sequence: AtomicU64,
 }
 
 impl Receipt {
@@ -42,6 +46,43 @@ impl Receipt {
             confirmation_changed: Notify::new(),
             written_changed: OnceLock::new(),
             deadline,
+            pooled_qos0: false,
+            qos0_sequence: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new_qos0(deadline: Deadline) -> Self {
+        let mut receipt = Self::new(deadline);
+        receipt.pooled_qos0 = true;
+        receipt
+    }
+
+    pub fn reset_qos0(&mut self, deadline: Deadline) {
+        self.generation.take();
+        self.completion.take();
+        self.written.take();
+        *self.qos0_sequence.get_mut() = 0;
+        self.deadline = deadline;
+    }
+
+    fn qos0_fence(&self) -> Option<Qos0Fence> {
+        let sequence = self.qos0_sequence.load(Ordering::Acquire);
+        (sequence != 0).then(|| Qos0Fence {
+            generation: self
+                .generation
+                .get()
+                .expect("admitted QoS 0 generation")
+                .clone(),
+            sequence,
+        })
+    }
+
+    pub fn set_qos0_sequence(&self, sequence: u64) {
+        self.qos0_sequence.store(sequence, Ordering::Release);
+        // A drain obtained before admission still owns this receipt. Wake it
+        // once so it can switch to generation-wide transport progress.
+        if let Some(changed) = self.written_changed.get() {
+            changed.notify_waiters();
         }
     }
 
@@ -93,7 +134,10 @@ impl PublishOperation {
     }
 
     pub fn drain_receipt(&self) -> PublishDrain {
-        PublishDrain(self.receipt.clone())
+        PublishDrain(match self.receipt.qos0_fence() {
+            Some(fence) => Drain::Qos0(fence),
+            None => Drain::Receipt(self.receipt.clone()),
+        })
     }
 
     /// QoS 0 completes at engine admission; QoS 1/2 at PUBACK/PUBCOMP (or rejection).
@@ -162,35 +206,61 @@ impl PublishOperation {
 /// A per-operation local transport write-and-flush fence.
 /// Success does not prove broker delivery.
 #[derive(Clone)]
-pub struct PublishDrain(Arc<Receipt>);
+pub struct PublishDrain(Drain);
+
+#[derive(Clone)]
+enum Drain {
+    Receipt(Arc<Receipt>),
+    Qos0(Qos0Fence),
+}
 
 impl PublishDrain {
     /// Compare the transports on which the operations were admitted. Every new
     /// transport, including an intentional reconnect, has a distinct generation.
     pub fn same_connection(&self, other: &Self) -> bool {
-        match (self.0.generation.get(), other.0.generation.get()) {
+        match (self.generation(), other.generation()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
     pub fn is_written(&self) -> bool {
-        matches!(self.0.written.get(), Some(Ok(())))
+        match &self.0 {
+            Drain::Qos0(fence) => matches!(fence.result(), Some(Ok(()))),
+            Drain::Receipt(receipt) => match receipt.qos0_fence() {
+                Some(fence) => matches!(fence.result(), Some(Ok(()))),
+                None => matches!(receipt.written.get(), Some(Ok(()))),
+            },
+        }
+    }
+
+    fn generation(&self) -> Option<&Arc<WriteProgress>> {
+        match &self.0 {
+            Drain::Receipt(receipt) => receipt.generation.get(),
+            Drain::Qos0(fence) => Some(&fence.generation),
+        }
     }
 
     /// Wait only through this operation, without disconnecting the shared client.
     pub async fn drain_through(&self, deadline: Deadline) -> Result<(), MqttClientError> {
+        let receipt = match &self.0 {
+            Drain::Qos0(fence) => return fence.drain_through(deadline).await,
+            Drain::Receipt(receipt) => receipt,
+        };
         loop {
-            if let Some(result) = self.0.written.get() {
+            if let Some(fence) = receipt.qos0_fence() {
+                return fence.drain_through(deadline).await;
+            }
+            if let Some(result) = receipt.written.get() {
                 return result.clone();
             }
-            let changed = self
-                .0
+            let changed = receipt
                 .written_changed
                 .get_or_init(|| Box::new(Notify::new()))
                 .notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.0.written.get().is_some() {
+            if receipt.written.get().is_some() || receipt.qos0_sequence.load(Ordering::Acquire) != 0
+            {
                 continue;
             }
             tokio::time::timeout_at(deadline, changed)
@@ -234,8 +304,8 @@ impl Drop for TrackedCommand {
 #[derive(Debug)]
 #[must_use = "Send a tracked publication or drop the permit to release capacity"]
 pub struct TrackedPublishPermit<'a> {
-    permit: mpsc::Permit<'a, TokioClientCommand>,
-    sender: &'a mpsc::Sender<TokioClientCommand>,
+    pub(super) permit: mpsc::Permit<'a, TokioClientCommand>,
+    pub(super) sender: &'a mpsc::Sender<TokioClientCommand>,
 }
 
 impl TrackedPublishPermit<'_> {
@@ -246,6 +316,14 @@ impl TrackedPublishPermit<'_> {
     /// worker stops before admission, the receipt reports that terminal failure.
     pub fn send(self, command: PublishCommand, deadline: Deadline) -> PublishOperation {
         let receipt = Arc::new(Receipt::new(deadline));
+        self.send_receipt(command, receipt)
+    }
+
+    pub(super) fn send_receipt(
+        self,
+        command: PublishCommand,
+        receipt: Arc<Receipt>,
+    ) -> PublishOperation {
         if !self.sender.is_closed() {
             self.permit
                 .send(TokioClientCommand::PublishTracked(TrackedCommand {
