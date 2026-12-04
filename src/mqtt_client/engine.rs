@@ -6629,6 +6629,8 @@ mod tests {
         #[cfg(feature = "quic-proto-openssl")]
         let provider = rustls_openssl::default_provider();
         #[cfg(not(feature = "quic-proto-openssl"))]
+        // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
 
         rustls::ClientConfig::builder_with_provider(Arc::new(provider))

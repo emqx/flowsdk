@@ -1092,6 +1092,8 @@ mod tests {
             cert.sign(signing_key, MessageDigest::sha256()).unwrap();
             cert.build()
         }
+        // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let ca_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
