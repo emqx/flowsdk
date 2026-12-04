@@ -38,6 +38,8 @@ pub(super) fn client_config(
     #[cfg(feature = "quic-openssl")]
     let provider = rustls_openssl::default_provider();
     #[cfg(not(feature = "quic-openssl"))]
+    // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()

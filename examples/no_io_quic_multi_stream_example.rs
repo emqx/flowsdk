@@ -131,6 +131,8 @@ pub fn run_example(exit_when_rcvd: bool) -> Result<(), Box<dyn std::error::Error
     #[cfg(feature = "quic-proto-openssl")]
     let _ = rustls_openssl::default_provider().install_default();
     #[cfg(not(feature = "quic-proto-openssl"))]
+    // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mqtt_opts = MqttClientOptions::builder()

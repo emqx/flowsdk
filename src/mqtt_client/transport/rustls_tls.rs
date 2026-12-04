@@ -73,6 +73,10 @@ mod imp {
                 })?;
             }
 
+            // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+
             // Build rustls config with or without client auth
             let mut cfg = if let (Some(chain), Some(key)) = (
                 self.client_cert_chain.clone(),
@@ -88,7 +92,7 @@ mod imp {
                 })?;
                 let key_der: PrivateKeyDer<'static> = parsed_key.clone_key();
 
-                super::super::tls_config_builder(rustls::crypto::ring::default_provider())
+                super::super::tls_config_builder(provider)
                     .with_root_certificates(roots)
                     .with_client_auth_cert(chain_der, key_der)
                     .map_err(|e| {
@@ -98,7 +102,7 @@ mod imp {
                         ))
                     })?
             } else {
-                super::super::tls_config_builder(rustls::crypto::ring::default_provider())
+                super::super::tls_config_builder(provider)
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             };
