@@ -1414,7 +1414,7 @@ fn reconnect_does_not_reuse_aliases_in_unsent_publications() {
     command.properties.push(Property::TopicAlias(1));
     client.publish(command.clone()).unwrap();
     drain(&mut client);
-    command.payload = vec![2].into();
+    command.payload = [2].as_slice().into();
     client.publish(command).unwrap();
     client.handle_connection_lost();
     client.connect().unwrap();
