@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
 use super::super::tracked::{PublishOperation, Receipt, TrackedCommand};
 use super::*;
 use crate::mqtt_client::transport::TransportError;
@@ -109,6 +110,211 @@ fn request(qos: u8, deadline: tokio::time::Instant) -> (TrackedCommand, PublishO
 }
 fn deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(1)
+}
+
+struct PublishCallbacks(Arc<Mutex<Vec<TokioMqttEvent>>>);
+
+#[async_trait]
+impl TokioMqttEventHandler for PublishCallbacks {
+    async fn on_published(&mut self, result: &PublishResult) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(TokioMqttEvent::Published(result.clone()));
+    }
+
+    async fn on_error(&mut self, error: &MqttClientError) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(TokioMqttEvent::Error(error.clone()));
+    }
+}
+
+struct Qos1FailureCase {
+    worker: TokioClientWorker,
+    publisher: Qos1Publisher,
+    callbacks: Arc<Mutex<Vec<TokioMqttEvent>>>,
+    id: u16,
+}
+
+impl Qos1FailureCase {
+    async fn new(version: u8) -> Self {
+        let callbacks = Arc::new(Mutex::new(Vec::new()));
+        let (mut worker, tx) = test_support::connected_worker(
+            MqttClientOptions::builder()
+                .mqtt_version(version)
+                .clean_start(false)
+                .session_expiry_interval(3600)
+                .keep_alive(0)
+                .reconnect(true)
+                .operation_timeouts(crate::mqtt_client::opts::OperationTimeouts {
+                    publish: Some(Duration::from_secs(1)),
+                    ..Default::default()
+                })
+                .build(),
+            Box::new(PublishCallbacks(callbacks.clone())),
+            TokioAsyncClientConfig::default(),
+        )
+        .await;
+        worker.stream = Some(Self::wire());
+        let mut publisher = Qos1Publisher::new(tx, Qos1PublisherConfig::default()).unwrap();
+        publisher
+            .try_publish(PublishCommand::simple("t", vec![1], 1, false))
+            .unwrap();
+        let command = worker.command_rx.recv().await.unwrap();
+        worker.handle_command(command).await;
+        worker.handle_outgoing().await.unwrap();
+        let id = *worker.tracked.keys().next().unwrap();
+        Self {
+            worker,
+            publisher,
+            callbacks,
+            id,
+        }
+    }
+
+    fn wire() -> BoxedTransport {
+        Box::new(Wire {
+            bytes: Arc::default(),
+            limit: usize::MAX,
+            write_gate: None,
+            flush_gate: None,
+        })
+    }
+
+    fn puback(&self) -> [u8; 4] {
+        [0x40, 2, (self.id >> 8) as u8, self.id as u8]
+    }
+
+    async fn check_packet_id_reuse(&mut self) {
+        assert!(
+            self.worker.tracked.is_empty(),
+            "retired IDs must release ownership markers"
+        );
+        let mut command = PublishCommand::simple("ordinary", vec![2], 1, false);
+        command.packet_id = Some(self.id);
+        assert_eq!(self.worker.publish(command).unwrap(), Some(self.id));
+        self.worker.handle_outgoing().await.unwrap();
+        let ack = self.puback();
+        test_support::receive(&mut self.worker, &ack).await;
+        assert!(matches!(
+            self.callbacks.lock().unwrap().as_slice(),
+            [TokioMqttEvent::Published(result)] if result.packet_id == Some(self.id)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_timeout_keeps_late_ack_private() {
+    for version in [4, 5] {
+        for same_batch in [false, true] {
+            let mut case = Qos1FailureCase::new(version).await;
+            let mut events = case
+                .worker
+                .engine
+                .handle_tick(Instant::now() + Duration::from_secs(2));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                MqttEvent::OperationFailed {
+                    operation: OperationKind::Publish,
+                    ..
+                }
+            )));
+            let ack = case.puback();
+            if same_batch {
+                events.extend(case.worker.engine.handle_incoming(&ack));
+            }
+            case.worker.dispatch_events(events).await;
+            assert!(matches!(
+                case.publisher.status().failure().unwrap().error,
+                MqttClientError::OperationTimeout { .. }
+            ));
+            assert!(case.publisher.drain_acked(1, deadline()).await.is_err());
+            if !same_batch {
+                test_support::receive(&mut case.worker, &ack).await;
+            }
+            assert!(
+                case.callbacks.lock().unwrap().is_empty(),
+                "late ACK leaked into callbacks"
+            );
+            assert!(case.publisher.drain_acked(1, deadline()).await.is_err());
+            case.check_packet_id_reuse().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos1_publisher_failure_stays_private_across_manual_reconnect() {
+    for (version, resumed) in [(4, true), (5, true), (5, false)] {
+        for stop in ["disconnect", "terminal loss", "disable reconnect"] {
+            let mut case = Qos1FailureCase::new(version).await;
+            match stop {
+                "disconnect" => case.worker.disconnect(0, vec![]).await.unwrap(),
+                "terminal loss" => {
+                    case.worker.config.auto_reconnect = false;
+                    case.worker.record_connection_lost(None);
+                }
+                _ => {
+                    case.worker.record_connection_lost(None);
+                    assert!(case.publisher.status().failure().is_none());
+                    case.worker
+                        .handle_command(TokioClientCommand::SetAutoReconnect { enabled: false })
+                        .await;
+                }
+            }
+            let failure = case
+                .publisher
+                .status()
+                .failure()
+                .expect("failure must be immediate");
+            assert!(case.publisher.drain_acked(1, deadline()).await.is_err());
+
+            case.worker
+                .handle_command(TokioClientCommand::Connect)
+                .await;
+            case.worker.connecting = None;
+            case.worker
+                .transport_connected(Ok(Qos1FailureCase::wire()))
+                .await;
+            case.worker.handle_outgoing().await.unwrap();
+            let connack = if version == 5 {
+                vec![0x20, 3, u8::from(resumed), 0, 0]
+            } else {
+                vec![0x20, 2, u8::from(resumed), 0]
+            };
+            test_support::receive(&mut case.worker, &connack).await;
+            case.worker.handle_outgoing().await.unwrap();
+            if resumed {
+                // Replay starts a fresh deadline; it must stay private even though
+                // the publisher was already failed by disconnect/terminal loss.
+                let events = case
+                    .worker
+                    .engine
+                    .handle_tick(Instant::now() + Duration::from_secs(2));
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    MqttEvent::OperationFailed {
+                        operation: OperationKind::Publish,
+                        ..
+                    }
+                )));
+                case.worker.dispatch_events(events).await;
+                let ack = case.puback();
+                test_support::receive(&mut case.worker, &ack).await;
+            }
+            assert!(
+                case.callbacks.lock().unwrap().is_empty(),
+                "{version}, {resumed}, {stop}"
+            );
+            assert_eq!(
+                case.publisher.status().failure().unwrap().error.to_string(),
+                failure.error.to_string()
+            );
+            assert!(case.publisher.drain_acked(1, deadline()).await.is_err());
+            case.check_packet_id_reuse().await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
