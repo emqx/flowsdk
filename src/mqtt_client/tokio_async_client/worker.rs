@@ -586,7 +586,8 @@ impl TokioClientWorker {
                 }
                 MqttEvent::Published(result) => {
                     match result.packet_id.and_then(|id| self.tracked.remove(&id)) {
-                        Some(TrackedCompletion::Qos1(token)) => {
+                        Some(TrackedCompletion::Qos1(None)) => continue,
+                        Some(TrackedCompletion::Qos1(Some(token))) => {
                             let outcome = if result.is_success() {
                                 Ok(())
                             } else {
@@ -656,12 +657,22 @@ impl TokioClientWorker {
                     match operation {
                         OperationKind::Connect => self.pending.fail_connect(&error),
                         OperationKind::Publish => {
-                            match packet_id.and_then(|id| self.tracked.remove(&id)) {
-                                Some(TrackedCompletion::Qos1(token)) => {
-                                    token.complete(Err(error));
+                            match packet_id.and_then(|id| {
+                                self.tracked.remove(&id).map(|completion| (id, completion))
+                            }) {
+                                Some((id, TrackedCompletion::Qos1(token))) => {
+                                    // An application deadline does not retire the MQTT
+                                    // exchange. Keep its ownership marker until PUBACK
+                                    // or a terminal failure (e.g. session loss) arrives.
+                                    if matches!(error, MqttClientError::OperationTimeout { .. }) {
+                                        self.tracked.insert(id, TrackedCompletion::Qos1(None));
+                                    }
+                                    if let Some(token) = token {
+                                        token.complete(Err(error));
+                                    }
                                     continue;
                                 }
-                                Some(TrackedCompletion::Operation(receipt)) => {
+                                Some((_, TrackedCompletion::Operation(receipt))) => {
                                     receipt.complete(Err(error.clone()));
                                 }
                                 None => {}
@@ -894,7 +905,7 @@ impl TokioClientWorker {
                 match result {
                     Ok(Some(id)) => {
                         self.tracked
-                            .insert(id, TrackedCompletion::Qos1(request.token));
+                            .insert(id, TrackedCompletion::Qos1(Some(request.token)));
                     }
                     Ok(None) => unreachable!("QoS 1 publisher validates QoS before submission"),
                     Err(error) => request.token.complete(Err(error)),
@@ -1167,7 +1178,9 @@ struct TrackedWrite {
 
 enum TrackedCompletion {
     Operation(std::sync::Arc<super::tracked::Receipt>),
-    Qos1(super::qos1::AckToken),
+    // None releases publisher state after failure while keeping late protocol
+    // completions private until the engine retires the packet ID.
+    Qos1(Option<super::qos1::AckToken>),
 }
 
 enum WriteReceipt {
@@ -1302,12 +1315,20 @@ impl TokioClientWorker {
     }
 
     fn fail_tracked(&mut self, error: &MqttClientError) {
-        for (_, receipt) in self.tracked.drain() {
-            match receipt {
-                TrackedCompletion::Operation(receipt) => receipt.fail(error.clone()),
-                TrackedCompletion::Qos1(token) => token.complete(Err(error.clone())),
+        self.tracked.retain(|_, completion| match completion {
+            TrackedCompletion::Operation(receipt) => {
+                receipt.fail(error.clone());
+                false
             }
-        }
+            TrackedCompletion::Qos1(token) => {
+                if let Some(token) = token.take() {
+                    token.complete(Err(error.clone()));
+                }
+                // Disconnect and terminal transport loss still allow the engine
+                // to retain this exchange for a later manual reconnect.
+                true
+            }
+        });
     }
 }
 
