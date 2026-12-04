@@ -282,7 +282,7 @@ mod tests {
             retain: false,
             topic_name: "test".to_string(),
             packet_id: Some(pid),
-            payload: vec![].into(),
+            payload: Default::default(),
             properties: vec![],
         })
     }
