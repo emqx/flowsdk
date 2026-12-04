@@ -31,8 +31,15 @@ use super::error::MqttClientError;
 use super::opts::MqttClientOptions;
 
 mod admission;
+mod qos0;
+pub use qos0::{Qos0PublishPermit, Qos0Publisher};
+mod qos1;
+pub use qos1::{
+    Qos1PublishFailure, Qos1PublishPermit, Qos1Publisher, Qos1PublisherConfig, Qos1PublisherStatus,
+    Qos1SubmitError,
+};
 mod tracked;
-pub use tracked::{PublishDrain, PublishOperation, TrackedPublishError};
+pub use tracked::{PublishDrain, PublishOperation, TrackedPublishError, TrackedPublishPermit};
 mod worker;
 use admission::{AdmissionBudget, AdmissionPermit, PublishAdmission};
 pub use admission::{PublishAdmissionConfig, PublishBatchAdmission, PublishBatchAdmissionError};
@@ -262,6 +269,7 @@ pub trait TokioMqttEventHandler: Send + Sync {
 #[derive(Debug)]
 enum TokioClientCommand {
     PublishTracked(tracked::TrackedCommand),
+    PublishQos1(qos1::Qos1Command),
     /// Connect to the broker
     Connect,
     /// Connect to the broker and wait for acknowledgment

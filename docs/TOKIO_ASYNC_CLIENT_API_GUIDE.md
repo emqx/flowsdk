@@ -19,6 +19,9 @@ acknowledgement or local completion; they do not block a runtime thread.
 | QoS 0 `publish_sync` | The engine validated and accepted the publication into its output queue |
 | `publish_with_command_admitted` (all QoS levels) | The engine validated and admitted this publication; no transport write or broker acknowledgement is promised |
 | `try_publish_tracked` | A command entered the worker queue and returned an operation receipt without yielding |
+| `try_publish_tracked_recover` | The same tracked submission, returning the original command on a full or closed queue |
+| `reserve_publish_tracked` | One worker command-queue slot is reserved; no publication has been submitted |
+| `TrackedPublishPermit::send` | A tracked command is submitted synchronously and its operation receipt returned |
 | `PublishOperation::wait` | Engine admission for QoS 0; PUBACK/PUBCOMP or a broker rejection for QoS 1/2 |
 | `PublishDrain::drain_through` | This operation's initial transport write completed locally; broker delivery is not implied |
 | `puback`, `pubrec`, `pubcomp` | The engine validated the receive stage, queued the acknowledgement, and updated its state |
@@ -52,6 +55,27 @@ without accepting the publication. Successful enqueueing transfers ownership to
 the worker: dropping the operation or timing out a wait does not retract it.
 The absolute `tokio::time::Instant` deadline limits confirmation waiting only;
 the worker may still admit and transmit a queued publication after that deadline.
+
+Use `try_publish_tracked_recover(command, deadline)` to retain ownership on
+submission failure. It returns Tokio's `TrySendError<PublishCommand>`: both
+`Full(command)` and `Closed(command)` contain the original, unsubmitted command
+with its buffers intact. Callers can move it into a later attempt without
+cloning the topic, payload or properties first. The worker also consumes the
+command's buffers when admitting it. The original `try_publish_tracked` keeps
+its `MqttClientError` return type and discards unsubmitted commands on error.
+Both nonblocking methods reserve capacity before allocating a receipt.
+
+To wait for backpressure without a retry timer, use
+`reserve_publish_tracked().await`, optionally wrapped in `timeout_at`. Cancelling
+that wait submits nothing and leaves the command with its caller. The returned
+`TrackedPublishPermit` holds one slot in the existing command queue. Its synchronous
+`send(command, deadline)` transfers ownership and returns the receipt without an
+intervening suspension. Save the operation before awaiting confirmation. Dropping
+an unused permit releases its slot; keep permits short-lived because they also
+consume capacity needed by control commands. A permit acquired before queue closure
+can still submit: if the worker has stopped, its receipt reports terminal failure.
+The confirmation deadline does not bound the preceding capacity wait; apply the
+same absolute deadline to both when the entire submission needs a time bound.
 
 ```rust
 use flowsdk::mqtt_client::commands::PublishCommand;
@@ -107,10 +131,50 @@ and reconnect; existing receipts retain their original generation.
 `is_written()` reports successful local write and flush completion. Retain an older
 failed fence when accumulating progress across reconnects so later writes do not
 hide that failure. QoS 1/2 confirmation remains the operation receipt's responsibility.
+Confirmation and write-fence notifications are independent: transport progress
+does not wake a task waiting only for PUBACK/PUBCOMP, and a confirmation does not
+wake drain waiters. A separate shared write notifier is allocated only when a
+drain must wait; inspecting or draining an already completed fence does not
+allocate that notifier. Terminal failure wakes both kinds of pending waiters
+without replacing a milestone that already completed.
 
 Tracked commands use the normal worker queue. A blocked callback can delay their
 admission and transport progress; do not await tracked completion inside a
 callback. The existing callback-safe admission API retains its dedicated queue.
+
+### Reusable QoS 0 publisher
+
+`client.qos0_publisher()` creates a `Qos0Publisher` with two cached admission
+receipts. Keep one publisher per sequential producer. Its
+`try_publish(command, deadline)` returns the same `PublishOperation` and owned
+`TrySendError<PublishCommand>` outcomes as `try_publish_tracked_recover`.
+`publisher.reserve().await` reserves a normal command-queue slot; its synchronous
+`send(command, deadline)` returns the operation without yielding. Apply the same
+absolute deadline to reservation and confirmation, and recheck it before sending
+if the application forbids submission after that deadline.
+
+The cache resets a receipt only when it has exclusive ownership. Retained
+operations, queued commands, and drain handles obtained before admission prevent
+reuse of their slots. If both slots remain referenced, publication uses an
+independent receipt. Thus the cache has a fixed size without imposing a new
+outstanding-operation limit or polling for slot reclamation. It does not bound
+completed handles retained by the application.
+
+After successful admission, `operation.drain_receipt()` returns a compact
+connection-generation/sequence fence. The worker advances a shared consecutive
+write prefix only after full write and flush. These fences do not retain admission
+receipts, so a sink can retain its last fence while reusing its publisher's slots.
+A drain obtained before admission also works, but retains its original receipt
+until dropped. It receives one notification at admission to follow the shared
+write progress. A shared write notifier is allocated only if a drain needs to wait.
+
+All tracked QoS 0 guarantees remain: success means engine admission; dropping or
+timing out an operation does not retract publication; write/flush failure remains
+visible; successful old prefixes survive later failure; new transport generations
+cannot erase old failures; QoS 0 is never replayed. The worker rejects nonzero-QoS
+commands with `InvalidConfiguration` without publication. Use the existing tracked
+API for QoS 1/2. This publisher still submits one command and confirms one
+publication at a time; it is not the batch admission API.
 
 ### Configuration precedence and reconnect
 
@@ -1888,3 +1952,45 @@ See `src/mqtt_client/raw_packet/malformed.rs` for complete list.
 
 ---
 
+
+## QoS 1 publishing without per-message receipts
+
+`client.qos1_publisher(Qos1PublisherConfig)` creates a single-producer publisher
+with one bounded completion ring. Defaults are 64 pending messages and 64 MiB of
+logical commands (topic, payload and properties; the same charge as
+`PublishAdmissionConfig`). These limits include queued and admitted publications,
+but exclude spare capacity, shared backing allocations and encoded frames. The
+worker's existing engine limits remain in effect. Publishers share the normal
+client command queue; this API adds neither a queue nor a worker task.
+
+Call `try_publish(command)` for individual QoS 1 commands. Success returns a
+monotonically increasing sequence and transfers ownership to the worker queue;
+it is not engine admission or broker confirmation. `Qos1SubmitError::Full` and
+`Rejected` return the unsubmitted command. On `Full`, `reserve(&command).await`
+waits for queue/window capacity without submitting; its permit's `send(command)`
+submits synchronously. Canceling/dropping a reservation does not publish. A
+replacement command must fit the reserved byte charge. Keep permits short-lived.
+
+Retain `publisher.status()` and await its `failed()` future once for background
+failure monitoring. It wakes only on the first terminal failure, including local
+engine rejection, negative PUBACK, session expiration or worker termination.
+Failures are sticky and scoped to the publisher. A single failure makes unresolved
+drains fail conservatively; successful prefixes remain successful. This API
+consumes its own `Published`/publish `OperationFailed` results without duplicating
+`on_published`/`on_error` callbacks. Connection-wide events are unchanged.
+
+Use `drain_acked(publisher.last_sequence(), deadline).await` at graceful-stop or
+checkpoint boundaries. Success confirms a contiguous prefix of successful PUBACKs;
+ACKs arriving out of order cannot skip a hole. A later sequence is outside the
+drain. Timeout cancels only the wait and a later drain can still succeed. The API
+has no per-message timeout: capacity bounds outstanding work, and the application
+sets reservation/drain deadlines. Successful ACKs wake capacity/drain waiters,
+not the persistent failure observer.
+
+Protocol packet IDs, payload retention and resumed-session replay still belong to
+the SDK. Dropping the publisher or canceling a drain does not retract accepted
+messages. Handle terminal failure as loss/uncertainty of already-owned work;
+blindly resubmitting may duplicate output. This is not a persistent outbox and
+process failure can lose accepted, unconfirmed messages. Applications checkpointing
+without storing SDK inflight state must successfully drain before committing a
+checkpoint that omits those payloads.

@@ -358,7 +358,7 @@ fn unsubscribed_filters_no_longer_forward_publications() {
 #[test]
 fn retained_messages_are_replaced_and_deleted_by_empty_payload() {
     let mut session = ServerSession::new(16);
-    for payload in [b"old".to_vec(), b"latest".to_vec()] {
+    for payload in [b"old".as_slice(), b"latest".as_slice()] {
         let mut retained = publication("sensors/temp", 0, 0);
         retained.retain = true;
         retained.payload = payload.into();

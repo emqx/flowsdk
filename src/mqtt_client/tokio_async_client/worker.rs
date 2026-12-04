@@ -369,8 +369,9 @@ impl Pending {
 }
 
 pub(super) struct TokioClientWorker {
-    tracked_generation: std::sync::Arc<()>,
-    tracked: HashMap<u16, std::sync::Arc<super::tracked::Receipt>>,
+    tracked_generation: std::sync::Arc<super::qos0::WriteProgress>,
+    qos0_sequence: u64,
+    tracked: HashMap<u16, TrackedCompletion>,
     tracked_output: std::collections::VecDeque<TrackedWrite>,
     pub(super) engine: MqttEngine,
     pub(super) stream: Option<BoxedTransport>,
@@ -396,7 +397,8 @@ impl TokioClientWorker {
         config: TokioAsyncClientConfig,
     ) -> Self {
         Self {
-            tracked_generation: std::sync::Arc::new(()),
+            tracked_generation: std::sync::Arc::default(),
+            qos0_sequence: 0,
             tracked: HashMap::new(),
             tracked_output: std::collections::VecDeque::new(),
             engine: MqttEngine::new(options),
@@ -525,7 +527,8 @@ impl TokioClientWorker {
                 }
                 self.stream = Some(transport);
                 // Explicit disconnect/reconnect does not pass through connection loss.
-                self.tracked_generation = std::sync::Arc::new(());
+                self.tracked_generation = std::sync::Arc::default();
+                self.qos0_sequence = 0;
                 self.engine.reset_for_new_transport();
                 self.engine.connect()
             }
@@ -582,9 +585,34 @@ impl TokioClientWorker {
                     );
                 }
                 MqttEvent::Published(result) => {
-                    if let Some(receipt) = result.packet_id.and_then(|id| self.tracked.remove(&id))
-                    {
-                        receipt.complete(Ok(result.clone()));
+                    match result.packet_id.and_then(|id| self.tracked.remove(&id)) {
+                        Some(TrackedCompletion::Qos1(None)) => continue,
+                        Some(TrackedCompletion::Qos1(Some(token))) => {
+                            let outcome = if result.is_success() {
+                                Ok(())
+                            } else {
+                                Err(MqttClientError::PublishFailed {
+                                    packet_id: result.packet_id,
+                                    reason_code: result.reason_code.unwrap_or(0x80),
+                                    reason_string: result.properties.as_ref().and_then(
+                                        |properties| {
+                                            properties.iter().find_map(|property| match property {
+                                                Property::ReasonString(reason) => {
+                                                    Some(reason.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                        },
+                                    ),
+                                })
+                            };
+                            token.complete(outcome);
+                            continue;
+                        }
+                        Some(TrackedCompletion::Operation(receipt)) => {
+                            receipt.complete(Ok(result.clone()));
+                        }
+                        None => {}
                     }
                     if let Some(tx) = result
                         .packet_id
@@ -629,9 +657,25 @@ impl TokioClientWorker {
                     match operation {
                         OperationKind::Connect => self.pending.fail_connect(&error),
                         OperationKind::Publish => {
-                            if let Some(receipt) = packet_id.and_then(|id| self.tracked.remove(&id))
-                            {
-                                receipt.complete(Err(error.clone()));
+                            match packet_id.and_then(|id| {
+                                self.tracked.remove(&id).map(|completion| (id, completion))
+                            }) {
+                                Some((id, TrackedCompletion::Qos1(token))) => {
+                                    // An application deadline does not retire the MQTT
+                                    // exchange. Keep its ownership marker until PUBACK
+                                    // or a terminal failure (e.g. session loss) arrives.
+                                    if matches!(error, MqttClientError::OperationTimeout { .. }) {
+                                        self.tracked.insert(id, TrackedCompletion::Qos1(None));
+                                    }
+                                    if let Some(token) = token {
+                                        token.complete(Err(error));
+                                    }
+                                    continue;
+                                }
+                                Some((_, TrackedCompletion::Operation(receipt))) => {
+                                    receipt.complete(Err(error.clone()));
+                                }
+                                None => {}
                             }
                             if let Some(tx) =
                                 packet_id.and_then(|id| self.pending.publish.remove(&id))
@@ -853,8 +897,23 @@ impl TokioClientWorker {
 
     async fn handle_command(&mut self, command: TokioClientCommand) {
         let result = match command {
+            TokioClientCommand::PublishQos1(request) => {
+                let result = match request.token.failure() {
+                    Some(error) => Err(error),
+                    None => self.publish(request.command),
+                };
+                match result {
+                    Ok(Some(id)) => {
+                        self.tracked
+                            .insert(id, TrackedCompletion::Qos1(Some(request.token)));
+                    }
+                    Ok(None) => unreachable!("QoS 1 publisher validates QoS before submission"),
+                    Err(error) => request.token.complete(Err(error)),
+                }
+                Ok(())
+            }
             TokioClientCommand::PublishTracked(request) => {
-                self.admit_tracked(&request).await;
+                self.admit_tracked(request).await;
                 Ok(())
             }
             TokioClientCommand::Connect => {
@@ -1065,7 +1124,8 @@ impl TokioClientWorker {
     }
 
     fn record_connection_lost(&mut self, reason: Option<u8>) -> Option<[TokioMqttEvent; 2]> {
-        self.tracked_generation = std::sync::Arc::new(());
+        self.tracked_generation = std::sync::Arc::default();
+        self.qos0_sequence = 0;
         // Encoded QoS 0 never enters the engine replay queue. Old write fences
         // fail permanently; QoS 1/2 remain owned by the engine's session state.
         self.tracked_output.clear();
@@ -1113,24 +1173,54 @@ fn admit_request(
 
 struct TrackedWrite {
     bytes: Vec<u8>,
-    receipt: std::sync::Arc<super::tracked::Receipt>,
+    receipt: WriteReceipt,
+}
+
+enum TrackedCompletion {
+    Operation(std::sync::Arc<super::tracked::Receipt>),
+    // None releases publisher state after failure while keeping late protocol
+    // completions private until the engine retires the packet ID.
+    Qos1(Option<super::qos1::AckToken>),
+}
+
+enum WriteReceipt {
+    Tracked(std::sync::Arc<super::tracked::Receipt>),
+    Qos0(super::qos0::Qos0Fence),
+}
+
+impl WriteReceipt {
+    fn written(&self, result: Result<(), MqttClientError>) {
+        match self {
+            Self::Tracked(receipt) => receipt.written(result),
+            Self::Qos0(fence) => fence.finish(result),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Tracked(receipt) => receipt.written.get().is_some(),
+            Self::Qos0(fence) => fence.result().is_some(),
+        }
+    }
 }
 
 impl Drop for TrackedWrite {
     fn drop(&mut self) {
-        self.receipt.written(Err(MqttClientError::ConnectionLost {
-            reason: "transport closed before tracked write completed".into(),
-        }));
+        // Completed writes need no fallback error allocation. An interrupted
+        // write still fails its fence when this guard is dropped.
+        if !self.receipt.is_complete() {
+            self.receipt.written(Err(MqttClientError::ConnectionLost {
+                reason: "transport closed before tracked write completed".into(),
+            }));
+        }
     }
 }
 
 impl Drop for TokioClientWorker {
     fn drop(&mut self) {
-        for receipt in self.tracked.values() {
-            receipt.fail(MqttClientError::OperationCancelled {
-                operation: "publish worker stopped".into(),
-            });
-        }
+        self.fail_tracked(&MqttClientError::OperationCancelled {
+            operation: "publish worker stopped".into(),
+        });
     }
 }
 
@@ -1149,7 +1239,23 @@ impl TokioClientWorker {
         }
     }
 
-    async fn admit_tracked(&mut self, request: &super::tracked::TrackedCommand) {
+    async fn admit_tracked(&mut self, mut request: super::tracked::TrackedCommand) {
+        if request.receipt.pooled_qos0 {
+            if request.command.as_ref().expect("owned tracked command").qos != 0 {
+                request.receipt.fail(MqttClientError::InvalidConfiguration {
+                    field: "qos".into(),
+                    reason: "Qos0Publisher accepts only QoS 0 publications".into(),
+                });
+                return;
+            }
+            if self.qos0_sequence == u64::MAX {
+                request.receipt.fail(MqttClientError::InvalidConfiguration {
+                    field: "qos0_sequence".into(),
+                    reason: "QoS 0 write sequence exhausted; create a new client".into(),
+                });
+                return;
+            }
+        }
         if let Err(error) = self.check_tracked_admission() {
             request.receipt.fail(error);
             return;
@@ -1165,7 +1271,7 @@ impl TokioClientWorker {
                 // A callback may have admitted more output. Preserve its order
                 // and recheck the connection after each drain.
                 Ok(()) if self.engine.has_pending_output() => continue,
-                Ok(()) => self.engine.publish_encoded(request.command.clone(), None),
+                Ok(()) => self.engine.publish_encoded(request.take_command(), None),
                 Err(error) => Err(error),
             };
             match result {
@@ -1176,12 +1282,21 @@ impl TokioClientWorker {
                         .set(self.tracked_generation.clone())
                         .unwrap();
                     if let Some(id) = packet_id {
-                        self.tracked.insert(id, request.receipt.clone());
+                        self.tracked
+                            .insert(id, TrackedCompletion::Operation(request.receipt.clone()));
                     }
-                    self.tracked_output.push_back(TrackedWrite {
-                        bytes,
-                        receipt: request.receipt.clone(),
-                    });
+                    let receipt = if request.receipt.pooled_qos0 {
+                        self.qos0_sequence += 1;
+                        request.receipt.set_qos0_sequence(self.qos0_sequence);
+                        WriteReceipt::Qos0(super::qos0::Qos0Fence {
+                            generation: self.tracked_generation.clone(),
+                            sequence: self.qos0_sequence,
+                        })
+                    } else {
+                        WriteReceipt::Tracked(request.receipt.clone())
+                    };
+                    self.tracked_output
+                        .push_back(TrackedWrite { bytes, receipt });
                     if packet_id.is_none() {
                         request.receipt.complete(Ok(PublishResult {
                             packet_id: None,
@@ -1200,9 +1315,20 @@ impl TokioClientWorker {
     }
 
     fn fail_tracked(&mut self, error: &MqttClientError) {
-        for (_, receipt) in self.tracked.drain() {
-            receipt.fail(error.clone());
-        }
+        self.tracked.retain(|_, completion| match completion {
+            TrackedCompletion::Operation(receipt) => {
+                receipt.fail(error.clone());
+                false
+            }
+            TrackedCompletion::Qos1(token) => {
+                if let Some(token) = token.take() {
+                    token.complete(Err(error.clone()));
+                }
+                // Disconnect and terminal transport loss still allow the engine
+                // to retain this exchange for a later manual reconnect.
+                true
+            }
+        });
     }
 }
 
