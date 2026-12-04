@@ -32,6 +32,85 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(1)
 }
 
+#[tokio::test]
+async fn waiting_for_ack_credit_leaves_the_control_queue_available() {
+    let bytes = admission::command_bytes(&command()).unwrap();
+    for (messages, byte_limit) in [(1, bytes * 2), (2, bytes)] {
+        let (control, mut rx) = mpsc::channel(1);
+        let mut publisher = Qos1Publisher::new(
+            control.clone(),
+            Qos1PublisherConfig {
+                max_pending_messages: messages,
+                max_pending_bytes: byte_limit,
+            },
+        )
+        .unwrap();
+        publisher.try_publish(command()).unwrap();
+        let outstanding = token(&mut rx).await;
+        let next = command();
+        let permit = {
+            let reservation = publisher.reserve(&next);
+            tokio::pin!(reservation);
+            assert!(futures::poll!(&mut reservation).is_pending());
+
+            for control_command in [
+                TokioClientCommand::Connect,
+                TokioClientCommand::Disconnect {
+                    reason_code: 0,
+                    properties: vec![],
+                    response_tx: None,
+                },
+                TokioClientCommand::Shutdown,
+            ] {
+                let kind = std::mem::discriminant(&control_command);
+                control.try_send(control_command).unwrap();
+                assert_eq!(std::mem::discriminant(&rx.try_recv().unwrap()), kind);
+                assert!(futures::poll!(&mut reservation).is_pending());
+            }
+
+            outstanding.complete(Ok(()));
+            reservation.await.unwrap()
+        };
+        assert_eq!(control.capacity(), 0, "a ready permit owns the queue slot");
+        assert_eq!(permit.send(next).unwrap(), 2);
+        token(&mut rx).await.complete(Ok(()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reservations_wake_on_failure_or_closure_at_either_capacity_wait() {
+    for wait_for_queue in [false, true] {
+        for close in [false, true] {
+            let (mut publisher, mut rx) = publisher(if wait_for_queue { 2 } else { 1 }, 1);
+            publisher.try_publish(command()).unwrap();
+            let outstanding = token(&mut rx).await;
+            if wait_for_queue {
+                publisher
+                    .sender
+                    .try_send(TokioClientCommand::Connect)
+                    .unwrap();
+            }
+            let next = command();
+            let reservation = publisher.reserve(&next);
+            tokio::pin!(reservation);
+            assert!(futures::poll!(&mut reservation).is_pending());
+            if close {
+                rx.close();
+            } else {
+                outstanding.complete(Err(MqttClientError::SessionExpired));
+            }
+            let result = tokio::time::timeout_at(deadline(), reservation)
+                .await
+                .unwrap();
+            if close {
+                assert!(matches!(result, Err(MqttClientError::ChannelClosed { .. })));
+            } else {
+                assert!(matches!(result, Err(MqttClientError::SessionExpired)));
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn bounded_ack_prefix_handles_holes_and_ring_reuse() {
     let (mut publisher, mut rx) = publisher(2, 2);

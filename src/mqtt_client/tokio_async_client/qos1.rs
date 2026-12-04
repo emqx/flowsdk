@@ -270,12 +270,7 @@ impl Qos1Publisher {
         command: &PublishCommand,
     ) -> Result<Qos1PublishPermit<'_>, MqttClientError> {
         let bytes = self.charge(command)?;
-        let status = self.status();
-        let permit = tokio::select! {
-            biased;
-            failure = status.failed() => return Err(failure.error),
-            permit = self.sender.reserve() => permit.map_err(|_| closed())?,
-        };
+        // Waiting for PUBACKs must not hold a queue slot needed by control commands.
         loop {
             let changed = self.progress.changed.notified();
             tokio::pin!(changed);
@@ -291,6 +286,14 @@ impl Qos1Publisher {
                 _ = self.sender.closed() => return Err(closed()),
             }
         }
+        // The exclusive publisher borrow keeps this credit available while the
+        // queue is full. Worker failures still interrupt the queue reservation.
+        let status = self.status();
+        let permit = tokio::select! {
+            biased;
+            failure = status.failed() => return Err(failure.error),
+            permit = self.sender.reserve() => permit.map_err(|_| closed())?,
+        };
         Ok(Qos1PublishPermit {
             permit,
             sender: &self.sender,
