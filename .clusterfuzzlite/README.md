@@ -16,6 +16,12 @@ This directory contains the configuration files for ClusterFuzzLite continuous f
 4. Fuzz targets are run with various sanitizers (address, undefined, memory)
 5. Results are uploaded as SARIF files for security analysis
 
+Fuzz targets retain FlowSDK's default features, including TLS. The build script
+statically links the OpenSSL libraries installed by `libssl-dev`, so targets can
+use TLS without requiring the builder's `libssl` and `libcrypto` shared libraries
+in the ClusterFuzzLite runner image. Both OpenSSL paths are set explicitly because
+`OPENSSL_STATIC=1` alone can still select shared libraries through pkg-config.
+
 ## Local Testing
 
 To test the build locally (requires Docker):

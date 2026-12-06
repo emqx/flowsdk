@@ -3,6 +3,14 @@
 # Navigate to project root
 cd $SRC/flowsdk
 
+# Keep TLS enabled, but link OpenSSL statically: the runner does not provide the
+# builder's shared libraries. Explicit paths bypass openssl-sys's pkg-config
+# linking, which can still select shared libraries from system directories.
+OPENSSL_LIB_DIR=$(pkg-config --variable=libdir openssl)
+OPENSSL_INCLUDE_DIR=$(pkg-config --variable=includedir openssl)
+export OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR
+export OPENSSL_STATIC=1
+
 # Build all fuzz targets using cargo-fuzz
 cd fuzz
 
