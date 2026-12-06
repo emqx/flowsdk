@@ -385,6 +385,7 @@ mod imp {
             #[cfg(feature = "quic-proto-openssl")]
             let provider = rustls_openssl::default_provider();
             #[cfg(not(feature = "quic-proto-openssl"))]
+            #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
             let provider = rustls::crypto::ring::default_provider();
             let builder = super::super::tls_config_builder(provider);
             // Build rustls config based on insecure_skip_verify flag

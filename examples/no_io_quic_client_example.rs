@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "quic-proto-openssl")]
     let _ = rustls_openssl::default_provider().install_default();
     #[cfg(not(feature = "quic-proto-openssl"))]
+    #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mqtt_opts = MqttClientOptions::builder()
         .client_id("no-io-quic-client")

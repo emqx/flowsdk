@@ -74,6 +74,8 @@ mod imp {
             }
 
             // Build rustls config with or without client auth
+            #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
+            let provider = rustls::crypto::ring::default_provider();
             let mut cfg = if let (Some(chain), Some(key)) = (
                 self.client_cert_chain.clone(),
                 self.client_private_key.clone(),
@@ -88,7 +90,7 @@ mod imp {
                 })?;
                 let key_der: PrivateKeyDer<'static> = parsed_key.clone_key();
 
-                super::super::tls_config_builder(rustls::crypto::ring::default_provider())
+                super::super::tls_config_builder(provider)
                     .with_root_certificates(roots)
                     .with_client_auth_cert(chain_der, key_der)
                     .map_err(|e| {
@@ -98,7 +100,7 @@ mod imp {
                         ))
                     })?
             } else {
-                super::super::tls_config_builder(rustls::crypto::ring::default_provider())
+                super::super::tls_config_builder(provider)
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             };

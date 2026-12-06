@@ -36,6 +36,7 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "quic-proto-openssl")]
     let provider = rustls_openssl::default_provider();
     #[cfg(not(feature = "quic-proto-openssl"))]
+    #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }
@@ -307,9 +308,10 @@ async fn tls_backends_verify_custom_roots_and_exchange_binary_data() {
         let identity = Identity::new();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
-            identity.server(Arc::new(rustls::crypto::ring::default_provider())),
-        ));
+        #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
+        let provider = rustls::crypto::ring::default_provider();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(identity.server(Arc::new(provider))));
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 let (socket, _) = listener.accept().await.unwrap();

@@ -171,6 +171,7 @@ async fn quic_handshake_works_without_a_global_provider() {
         #[cfg(feature = "quic-proto-openssl")]
         let provider = rustls_openssl::default_provider();
         #[cfg(not(feature = "quic-proto-openssl"))]
+        #[allow(deprecated, reason = "ring is an explicit non-PQ backend")]
         let provider = rustls::crypto::ring::default_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
