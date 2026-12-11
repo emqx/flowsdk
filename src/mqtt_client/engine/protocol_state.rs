@@ -471,7 +471,12 @@ impl<T: TimePoint> MqttEngine<T> {
     }
 
     pub(super) fn outgoing_bytes(&self) -> usize {
-        self.state.queued_bytes + self.outgoing_buffer.iter().map(Vec::len).sum::<usize>()
+        self.state.queued_bytes
+            + self
+                .outgoing_buffer
+                .iter()
+                .map(VecDeque::len)
+                .sum::<usize>()
     }
 
     pub(super) fn check_output_capacity(&self, additional: usize) -> Result<(), MqttClientError> {

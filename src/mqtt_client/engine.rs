@@ -119,6 +119,12 @@ pub enum QuicZeroRttStatus {
     Rejected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputAdmission {
+    Whole,
+    Prefix,
+}
+
 /// Events emitted by the MqttEngine to be handled by the application (I/O layer)
 #[derive(Debug, serde::Serialize)]
 pub enum MqttEvent {
@@ -252,7 +258,8 @@ pub struct MqttEngine<T: TimePoint = DefaultTime> {
 
     // Buffers and Parsers
     parser: MqttParser,
-    outgoing_buffer: VecDeque<Vec<u8>>,
+    // Each packet can release a prefix without moving its unread bytes.
+    outgoing_buffer: VecDeque<VecDeque<u8>>,
 
     // Retransmissions (MQTT v3) for packets originally sent on a specific logical
     // channel (e.g. a QUIC data stream). Drained by the transport via
@@ -537,20 +544,23 @@ impl<T: TimePoint> MqttEngine<T> {
     /// If the internal `events` buffer reaches `max_event_count`, this method will **stop processing**
     /// and return early, leaving remaining bytes in the internal buffer. The caller should
     /// consume events via `take_events()` and call `handle_incoming(&[])` again to resume processing.
-    fn handle_incoming_inner(&mut self, data: &[u8]) -> Vec<MqttEvent> {
+    fn handle_incoming_inner(
+        &mut self,
+        data: &[u8],
+        admission: InputAdmission,
+    ) -> (usize, Vec<MqttEvent>) {
         if self.state.input_closed {
-            return self.take_events();
+            return (0, self.take_events());
         }
-        if let Some(capacity) = self.options.max_incoming_buffer_bytes {
-            if self.parser.buffer().len().saturating_add(data.len()) > capacity {
-                self.fail_connection(MqttClientError::BufferFull {
-                    buffer_type: "incoming bytes".into(),
-                    capacity,
-                });
-                return self.take_events();
-            }
+        let accepted = data.len().min(self.incoming_capacity());
+        if admission == InputAdmission::Whole && accepted < data.len() {
+            self.fail_connection(MqttClientError::BufferFull {
+                buffer_type: "incoming bytes".into(),
+                capacity: self.options.max_incoming_buffer_bytes.unwrap(),
+            });
+            return (0, self.take_events());
         }
-        self.parser.feed(data);
+        self.parser.feed(&data[..accepted]);
         self.flush_responses();
 
         loop {
@@ -588,7 +598,20 @@ impl<T: TimePoint> MqttEngine<T> {
                         self.flush_responses();
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    // Only the parser knows whether it needs another byte. A full
+                    // buffer stalled on event or response capacity can still progress.
+                    let buffered = self.parser.buffer().len();
+                    if admission == InputAdmission::Prefix
+                        && self.options.max_incoming_buffer_bytes == Some(buffered)
+                    {
+                        self.fail_connection(MqttClientError::BufferFull {
+                            buffer_type: "incoming bytes".into(),
+                            capacity: buffered,
+                        });
+                    }
+                    break;
+                }
                 Err(e) => {
                     self.fail_connection(MqttClientError::from(e));
                     break;
@@ -596,7 +619,7 @@ impl<T: TimePoint> MqttEngine<T> {
             }
         }
         self.process_queue();
-        self.take_events()
+        (accepted, self.take_events())
     }
 
     fn handle_reduced_packet(
@@ -909,29 +932,34 @@ impl<T: TimePoint> MqttEngine<T> {
         !self.outgoing_buffer.is_empty() || !self.state.responses.is_empty()
     }
 
-    /// Take bytes ready to be sent to the network.
-    ///
-    /// This should be written to the underlying transport immediately.
-    /// Clears the internal outgoing buffer.
-    fn take_outgoing_inner(&mut self) -> Vec<u8> {
+    fn take_outgoing_inner(&mut self, max_bytes: usize) -> Vec<u8> {
         let mut all_bytes = Vec::new();
+        if max_bytes == 0 {
+            return all_bytes;
+        }
         loop {
-            while let Some(packet) = self.outgoing_buffer.pop_front() {
+            while let Some(front) = self.outgoing_buffer.front_mut() {
+                let remaining = max_bytes - all_bytes.len();
+                if front.len() > remaining {
+                    all_bytes.extend(front.drain(..remaining));
+                    return all_bytes;
+                }
+                let packet = self.outgoing_buffer.pop_front().unwrap();
                 if all_bytes.is_empty() {
                     // Reuse the first packet's allocation instead of allocating
                     // another buffer and copying its bytes.
-                    all_bytes = packet;
+                    all_bytes = Vec::from(packet);
                 } else {
                     all_bytes.extend(packet);
                 }
             }
             self.flush_responses();
             if !self.state.input_closed {
-                let events = self.handle_incoming_inner(&[]);
+                let (_, events) = self.handle_incoming_inner(&[], InputAdmission::Whole);
                 self.events.extend(events);
             }
             self.process_queue();
-            if self.outgoing_buffer.is_empty() {
+            if self.outgoing_buffer.is_empty() || all_bytes.len() == max_bytes {
                 break;
             }
         }
@@ -1966,7 +1994,7 @@ impl<T: TimePoint> MqttEngine<T> {
             Ok(bytes) => {
                 self.check_packet_size(&bytes)?;
                 self.check_output_capacity(bytes.len())?;
-                self.outgoing_buffer.push_back(bytes);
+                self.outgoing_buffer.push_back(bytes.into());
                 self.last_packet_sent = self.now;
                 Ok(())
             }
@@ -2050,7 +2078,7 @@ impl<T: TimePoint> MqttEngine<T> {
                                     .expect("reserved packet ID and checked quota");
                                 self.start_deadline(OperationKind::Publish, Some(pid));
                             }
-                            self.outgoing_buffer.push_back(bytes);
+                            self.outgoing_buffer.push_back(bytes.into());
                             self.last_packet_sent = self.now;
                         }
                     }
@@ -5144,6 +5172,28 @@ mod tests {
         assert_eq!(engine.outgoing_buffer.len(), 0);
 
         assert!(engine.enqueue_packet(packet).is_ok());
+    }
+
+    #[test]
+    fn zero_input_capacity_reports_buffer_full_on_an_empty_prefix_poll() {
+        let options = MqttClientOptions::builder()
+            .max_incoming_buffer_bytes(0)
+            .build();
+        let mut engine = MqttEngine::new(options);
+        engine.connect().unwrap();
+        let (used, events) = engine
+            .handle_incoming_prefix_at(&[], Instant::now())
+            .unwrap();
+        assert_eq!(used, 0);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            MqttEvent::Error(MqttClientError::BufferFull { capacity: 0, .. })
+        )));
+        assert!(engine
+            .handle_incoming_prefix_at(&[], Instant::now())
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]

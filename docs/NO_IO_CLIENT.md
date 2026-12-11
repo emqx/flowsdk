@@ -30,6 +30,24 @@ Output draining also progresses buffered protocol responses and queued publicati
 If application-event capacity pauses parsing, consume the events and call
 `handle_incoming(&[])` to process buffered input without waiting for another read.
 
+For budgeted I/O, call `handle_incoming_prefix_at(bytes, now)` and advance your
+read offset by the returned byte count. Process the events returned alongside it.
+`incoming_capacity()` reports room for additional input. If capacity reaches
+zero while connected, drain pending output and process buffered input with an
+empty slice before reading again. A packet that needs more room than the
+configured input limit produces a `BufferFull` error and a disconnect.
+A zero input limit reports this error even on an empty prefix call.
+
+`take_outgoing_bounded_at(max_bytes, now)` returns at most that many wire bytes.
+It can split one packet or combine several. A zero budget leaves output pending.
+Keep the returned bytes and a write offset across short writes or `WouldBlock`.
+As with `take_outgoing_at`, collect events generated during the drain with
+`take_events()`. Both bounded methods accept the caller’s monotonic clock.
+Read boundaries can affect when work becomes eligible. For example, when
+CONNACK arrives in its own read, a queued PUBLISH can enter the output stream
+before an acknowledgement for a later inbound PUBLISH. Both APIs follow the
+same scheduling rules.
+
 EOF is a lost connection. Discard the transport's unwritten tail and call
 `handle_connection_lost()`. The engine discards old wire bytes, partial input and
 connection-scoped aliases, while retaining accepted queued publications and eligible

@@ -132,9 +132,30 @@ impl<T: TimePoint> NoIoMqttClient<T> {
     ) -> Result<Vec<MqttEvent>, MqttClientError> {
         self.engine.handle_incoming_at(data, now)
     }
+    /// Additional input bytes the engine can accept. See [`MqttEngine::incoming_capacity`].
+    pub fn incoming_capacity(&self) -> usize {
+        self.engine.incoming_capacity()
+    }
+    /// Accept a prefix and return its byte count and ordered MQTT events.
+    /// Retry the remaining input after processing events and draining pending output.
+    pub fn handle_incoming_prefix_at(
+        &mut self,
+        data: &[u8],
+        now: T,
+    ) -> Result<(usize, Vec<MqttEvent>), MqttClientError> {
+        self.engine.handle_incoming_prefix_at(data, now)
+    }
     /// Run `take_outgoing` with caller-supplied monotonic time.
     pub fn take_outgoing_at(&mut self, now: T) -> Result<Vec<u8>, MqttClientError> {
         self.engine.take_outgoing_at(now)
+    }
+    /// Drain at most `max_bytes` in wire order. Retain the returned bytes across short writes.
+    pub fn take_outgoing_bounded_at(
+        &mut self,
+        max_bytes: usize,
+        now: T,
+    ) -> Result<Vec<u8>, MqttClientError> {
+        self.engine.take_outgoing_bounded_at(max_bytes, now)
     }
     /// Run `handle_tick` with caller-supplied monotonic time.
     pub fn handle_tick_at(&mut self, now: T) -> Result<Vec<MqttEvent>, MqttClientError> {
