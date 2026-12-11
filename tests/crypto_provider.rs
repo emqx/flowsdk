@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#![cfg(any(feature = "tls", feature = "rustls-tls", feature = "quic"))]
+#![cfg(any(feature = "tls", feature = "tls-proto", feature = "quic"))]
 
 fn identity() -> (
     openssl::pkey::PKey<openssl::pkey::Private>,
@@ -44,6 +44,180 @@ fn identity() -> (
     cert.append_extension(san).unwrap();
     cert.sign(&key, MessageDigest::sha256()).unwrap();
     (key, cert.build())
+}
+
+#[cfg(feature = "tls-proto")]
+mod sans_io {
+    use flowsdk::mqtt_client::{
+        MqttClientError, MqttClientOptions, MqttEvent, TlsMqttEngine, TlsRecordEngine,
+    };
+    use flowsdk::mqtt_serde::{control_packet::MqttPacket, parser::ParseOk};
+    use rustls::{
+        crypto::CryptoProvider, ClientConfig, RootCertStore, ServerConfig, ServerConnection,
+    };
+    use std::{
+        io::{Read, Write},
+        sync::Arc,
+        time::Instant,
+    };
+
+    fn configs(provider: CryptoProvider, trust_server: bool) -> (ClientConfig, ServerConfig) {
+        let (key, cert) = super::identity();
+        let cert = rustls::pki_types::CertificateDer::from(cert.to_der().unwrap());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.private_key_to_pkcs8().unwrap());
+        let provider = Arc::new(provider);
+        let mut roots = RootCertStore::empty();
+        if trust_server {
+            roots.add(cert.clone()).unwrap();
+        }
+        let client = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap();
+        (client, server)
+    }
+
+    #[test]
+    #[allow(deprecated, reason = "ring is an explicitly supported provider")]
+    fn caller_drives_mqtt_over_tls_with_either_provider() {
+        for provider in [
+            rustls::crypto::ring::default_provider(),
+            rustls_openssl::default_provider(),
+        ] {
+            let (config, server) = configs(provider, true);
+            let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+            let now = Instant::now();
+            let mut client = TlsMqttEngine::new_at(
+                MqttClientOptions::default(),
+                "localhost",
+                Arc::new(config),
+                now,
+            )
+            .unwrap();
+            client.connect_at(now).unwrap();
+            let mut connected = 0;
+            let mut received_connect = false;
+            for _ in 0..10 {
+                connected += client
+                    .handle_tick_at(now)
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, MqttEvent::Connected(_)))
+                    .count();
+                for mut fragment in client.take_socket_data().chunks(31) {
+                    server.read_tls(&mut fragment).unwrap();
+                    server.process_new_packets().unwrap();
+                }
+                let mut mqtt = [0; 1024];
+                if let Ok(n) = server.reader().read(&mut mqtt) {
+                    assert!(matches!(MqttPacket::from_bytes_with_version(&mqtt[..n], 5),
+                        Ok(ParseOk::Packet(MqttPacket::Connect5(_), consumed)) if consumed == n));
+                    assert!(!received_connect);
+                    received_connect = true;
+                    server.writer().write_all(&[0x20, 3, 0, 0, 0]).unwrap();
+                }
+                let mut wire = Vec::new();
+                server.write_tls(&mut wire).unwrap();
+                if !wire.is_empty() {
+                    let stale = now - std::time::Duration::from_secs(1);
+                    assert!(matches!(
+                        client.handle_socket_data_at(&wire, stale),
+                        Err(MqttClientError::InvalidConfiguration { .. })
+                    ));
+                }
+                for fragment in wire.chunks(17) {
+                    client.handle_socket_data_at(fragment, now).unwrap();
+                }
+            }
+            assert!(received_connect && client.is_connected());
+            assert_eq!(connected, 1);
+        }
+    }
+
+    #[test]
+    fn authenticated_records_carry_arbitrary_plaintext_in_both_directions() {
+        let (mut config, mut server) = configs(rustls_openssl::default_provider(), true);
+        config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+        let mut client =
+            TlsRecordEngine::new("127.0.0.1".try_into().unwrap(), Arc::new(config)).unwrap();
+        assert_eq!(client.alpn_protocol(), None);
+        for _ in 0..10 {
+            let flight = client.take_socket_data();
+            let mut input = flight.as_slice();
+            while !input.is_empty() {
+                assert!(server.read_tls(&mut input).unwrap() > 0);
+                server.process_new_packets().unwrap();
+            }
+            let mut flight = Vec::new();
+            server.write_tls(&mut flight).unwrap();
+            let mut input = flight.as_slice();
+            while !input.is_empty() {
+                let used = client.handle_socket_data(input).unwrap();
+                assert!(used > 0);
+                input = &input[used..];
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(client.alpn_protocol(), Some(b"h2".as_slice()));
+
+        assert_eq!(client.write_plaintext(b"hello").unwrap(), 5);
+        server
+            .read_tls(&mut client.take_socket_data().as_slice())
+            .unwrap();
+        server.process_new_packets().unwrap();
+        let mut greeting = [0; 5];
+        server.reader().read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"hello");
+        server.writer().write_all(b"world").unwrap();
+        let mut reply = Vec::new();
+        server.write_tls(&mut reply).unwrap();
+        assert_eq!(client.handle_socket_data(&reply).unwrap(), reply.len());
+        assert_eq!(client.read_plaintext(&mut greeting[..2]).unwrap(), 2);
+        assert_eq!(client.handle_socket_data(&[]).unwrap(), 0);
+        assert_eq!(client.read_plaintext(&mut greeting[2..]).unwrap(), 3);
+        assert_eq!(&greeting, b"world");
+        assert_eq!(
+            client.read_plaintext(&mut greeting).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.send_close_notify();
+        reply.clear();
+        server.write_tls(&mut reply).unwrap();
+        assert_eq!(client.handle_socket_data(&reply).unwrap(), reply.len());
+        assert_eq!(client.read_plaintext(&mut greeting).unwrap(), 0);
+    }
+
+    #[test]
+    fn record_engine_rejects_an_untrusted_peer_before_releasing_plaintext() {
+        let (config, server) = configs(rustls_openssl::default_provider(), false);
+        let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+        let mut client =
+            TlsRecordEngine::new("localhost".try_into().unwrap(), Arc::new(config)).unwrap();
+        server
+            .read_tls(&mut client.take_socket_data().as_slice())
+            .unwrap();
+        server.process_new_packets().unwrap();
+        server.writer().write_all(b"application data").unwrap();
+        let mut reply = Vec::new();
+        server.write_tls(&mut reply).unwrap();
+        let error = client.handle_socket_data(&reply).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(client.read_plaintext(&mut [0; 16]).is_err());
+        client.reset_for_new_transport().unwrap();
+        assert!(client.is_handshaking() && client.has_pending_output());
+    }
 }
 
 // This integration-test executable never installs a global provider. Keep it

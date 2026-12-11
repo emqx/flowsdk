@@ -162,6 +162,32 @@ wire buffers and event queues.
   or 0x19). A broker-sent successful AUTH uses reason zero.
 - `NoIoMqttClient` is `Send + Sync`; mutations still require exclusive access.
 
+## Caller-driven TLS
+
+Enable `tls-proto` with default features disabled to use Rustls on `std` with
+your own I/O loop. Supply an `Arc<rustls::ClientConfig>` built with your trust
+roots and explicit crypto provider (for example, ring or rustls-openssl), and
+the expected server name. The `rustls-tls` feature also exposes the Tokio client.
+
+Construct `TlsMqttEngine::new_at(options, server_name, config, now)`. Call
+`connect_at(now)` to start MQTT. Feed ciphertext through
+`handle_socket_data_at`, drive pending work and MQTT deadlines with
+`handle_tick_at`, and write bytes from `take_socket_data`. Keep any unwritten
+tail across short socket writes. Process the events returned by each tick;
+`take_events` can also collect events immediately after a read. A successful
+CONNACK marks the MQTT connection established. Use the same monotonic clock for
+all `_at` calls. Rustls uses the time provider in `ClientConfig` for certificate
+validation.
+
+For a protocol that owns its own plaintext framing, use `TlsRecordEngine`.
+Advance the encrypted input by the count returned by `handle_socket_data`,
+drain `read_plaintext` into a nonempty buffer, and retry the remaining ciphertext.
+`WouldBlock` means more records are needed. `Ok(0)` means the peer sent
+`close_notify`; stop reading. A TLS processing error ends the connection attempt.
+Wait for `is_handshaking()` to become false before starting an authenticated
+application handshake, then check `alpn_protocol()` if the protocol uses ALPN.
+`write_plaintext` returns the number of bytes accepted.
+
 ## Examples
 
 For local plain TCP:

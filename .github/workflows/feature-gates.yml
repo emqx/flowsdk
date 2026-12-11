@@ -110,6 +110,8 @@ jobs:
             features: tls
           - name: rustls-tls
             features: rustls-tls
+          - name: tls-proto
+            features: tls-proto
           - name: both-tls
             features: tls,rustls-tls
           - name: quic-proto-ring

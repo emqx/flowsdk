@@ -114,7 +114,7 @@ impl<T: TimePoint> MqttEngine<T> {
         }
     }
 
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "tls-proto")]
     pub(crate) fn defer_events(&mut self, events: Vec<MqttEvent>) {
         self.events.extend(events);
     }

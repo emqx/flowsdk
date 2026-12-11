@@ -70,9 +70,11 @@ quic-openssl = ["quic", "quic-proto-openssl", "dep:quinn-openssl"]
 quic-proto = ["std", "dep:bytes", "dep:quinn-proto", "dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
 # Sans-I/O QUIC protocol engine — OpenSSL crypto (for release-small builds)
 quic-proto-openssl = ["quic-proto", "dep:quinn-proto-openssl", "dep:rustls-openssl"]
+# Caller-driven Rustls. Applications select the crypto provider in ClientConfig.
+tls-proto = ["std", "dep:rustls"]
 # Rustls-based TLS over TCP (mqtts://) transport support
 rustls-tls = [
-	"dep:rustls",
+	"tls-proto",
 	"dep:rustls-native-certs",
 	"dep:rustls-pki-types",
 	"dep:tokio-rustls",
@@ -112,6 +114,8 @@ serde_json = "1.0"
 futures = "0.3"
 clap = { version = "4.5", features = ["derive"] }
 openssl = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-openssl = "0.3"
 tempfile = "3"
 tokio = { version = "1.0", features = ["test-util"] }
 

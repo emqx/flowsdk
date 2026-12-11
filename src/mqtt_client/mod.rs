@@ -14,8 +14,10 @@ pub mod opts;
 mod payload_tests;
 #[cfg(feature = "protocol-testing")]
 pub mod raw_packet;
-#[cfg(feature = "rustls-tls")]
+#[cfg(feature = "tls-proto")]
 pub mod tls_engine;
+#[cfg(feature = "tls-proto")]
+pub mod tls_records;
 #[cfg(feature = "async-client")]
 pub mod tokio_async_client;
 #[cfg(feature = "quic")]
@@ -41,8 +43,10 @@ pub use engine::{QuicMqttEngine, QuicZeroRttConfig, QuicZeroRttStatus};
 pub use error::{MqttClientError, MqttClientResult};
 pub use no_io_client::{NoIoMqttClient, PortableNoIoMqttClient};
 pub use opts::{MqttClientOptions, MqttClientOptionsBuilder, OperationTimeouts};
-#[cfg(feature = "rustls-tls")]
+#[cfg(feature = "tls-proto")]
 pub use tls_engine::TlsMqttEngine;
+#[cfg(feature = "tls-proto")]
+pub use tls_records::TlsRecordEngine;
 #[cfg(feature = "async-client")]
 pub use tokio_async_client::{
     PublishAdmissionConfig, PublishBatchAdmission, PublishBatchAdmissionError,

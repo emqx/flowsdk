@@ -58,7 +58,7 @@ impl<T: TimePoint> MqttEngine<T> {
         Ok(())
     }
 
-    pub(super) fn begin_update(&mut self, now: T) -> Result<(), MqttClientError> {
+    pub(in crate::mqtt_client) fn begin_update(&mut self, now: T) -> Result<(), MqttClientError> {
         if now < self.now {
             return Err(Self::clock_error("timestamp moved backwards"));
         }

@@ -7,7 +7,7 @@ impl MqttEngine<Instant> {
         Self::new_at(options, Instant::now())
     }
 
-    fn host_now(&self) -> Instant {
+    pub(in crate::mqtt_client) fn host_now(&self) -> Instant {
         Instant::now().max(self.now)
     }
     pub fn handle_connection_lost(&mut self) {
