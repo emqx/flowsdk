@@ -49,7 +49,8 @@ fn identity() -> (
 #[cfg(feature = "tls-proto")]
 mod sans_io {
     use flowsdk::mqtt_client::{
-        MqttClientError, MqttClientOptions, MqttEvent, TlsMqttEngine, TlsRecordEngine,
+        MqttClientError, MqttClientOptions, MqttEvent, PublishCommand, SubscribeCommand,
+        TlsMqttEngine, TlsRecordEngine, UnsubscribeCommand,
     };
     use flowsdk::mqtt_serde::{control_packet::MqttPacket, parser::ParseOk};
     use rustls::{
@@ -93,7 +94,7 @@ mod sans_io {
         ] {
             let (config, server) = configs(provider, true);
             let mut server = ServerConnection::new(Arc::new(server)).unwrap();
-            let now = Instant::now();
+            let now = Instant::now() - std::time::Duration::from_secs(1);
             let mut client = TlsMqttEngine::new_at(
                 MqttClientOptions::default(),
                 "localhost",
@@ -138,6 +139,21 @@ mod sans_io {
             }
             assert!(received_connect && client.is_connected());
             assert_eq!(connected, 1);
+
+            client
+                .publish_at(PublishCommand::simple("clock", vec![42], 0, false), now)
+                .unwrap();
+            client
+                .subscribe_at(SubscribeCommand::single("clock", 0), now)
+                .unwrap();
+            client
+                .unsubscribe_at(UnsubscribeCommand::from_topics(vec!["clock".into()]), now)
+                .unwrap();
+            client.try_send_ping_at(now).unwrap();
+            client.handle_tick_at(now).unwrap();
+            client.handle_connection_lost_at(now).unwrap();
+            client.handle_tick_at(now).unwrap();
+            assert!(!client.is_connected());
         }
     }
 

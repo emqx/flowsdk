@@ -12,6 +12,7 @@ use super::engine::{MqttEngine, MqttEvent};
 use super::error::MqttClientError;
 use super::opts::MqttClientOptions;
 use super::tls_records::TlsRecordEngine;
+use crate::mqtt_serde::mqttv5::common::properties::Property;
 
 /// A "Sans-I/O" MQTT over TLS protocol engine.
 ///
@@ -77,6 +78,11 @@ impl TlsMqttEngine {
 
     pub fn handle_connection_lost(&mut self) {
         self.mqtt_engine.handle_connection_lost();
+    }
+
+    /// Record transport loss and schedule any reconnect using the caller's clock.
+    pub fn handle_connection_lost_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.mqtt_engine.handle_connection_lost_at(now)
     }
 
     /// Feed encrypted data received from the socket into the TLS engine.
@@ -180,16 +186,48 @@ impl TlsMqttEngine {
         self.mqtt_engine.publish(command)
     }
 
+    /// Publish at the caller's monotonic timestamp.
+    pub fn publish_at(
+        &mut self,
+        command: PublishCommand,
+        now: Instant,
+    ) -> Result<Option<u16>, MqttClientError> {
+        self.mqtt_engine.publish_at(command, now)
+    }
+
     pub fn subscribe(&mut self, command: SubscribeCommand) -> Result<u16, MqttClientError> {
         self.mqtt_engine.subscribe(command)
+    }
+
+    /// Subscribe at the caller's monotonic timestamp.
+    pub fn subscribe_at(
+        &mut self,
+        command: SubscribeCommand,
+        now: Instant,
+    ) -> Result<u16, MqttClientError> {
+        self.mqtt_engine.subscribe_at(command, now)
     }
 
     pub fn unsubscribe(&mut self, command: UnsubscribeCommand) -> Result<u16, MqttClientError> {
         self.mqtt_engine.unsubscribe(command)
     }
 
+    /// Unsubscribe at the caller's monotonic timestamp.
+    pub fn unsubscribe_at(
+        &mut self,
+        command: UnsubscribeCommand,
+        now: Instant,
+    ) -> Result<u16, MqttClientError> {
+        self.mqtt_engine.unsubscribe_at(command, now)
+    }
+
     pub fn disconnect(&mut self) -> Result<(), MqttClientError> {
         self.mqtt_engine.disconnect()
+    }
+
+    /// Queue MQTT DISCONNECT at the caller's monotonic timestamp.
+    pub fn disconnect_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.mqtt_engine.disconnect_at(now)
     }
 
     pub fn try_disconnect(&mut self) -> Result<(), MqttClientError> {
@@ -199,10 +237,21 @@ impl TlsMqttEngine {
     pub fn try_disconnect_with(
         &mut self,
         reason_code: u8,
-        properties: Vec<crate::mqtt_serde::mqttv5::common::properties::Property>,
+        properties: Vec<Property>,
     ) -> Result<(), MqttClientError> {
         self.mqtt_engine
             .try_disconnect_with(reason_code, properties)
+    }
+
+    /// Queue MQTT DISCONNECT with a reason and properties at the supplied time.
+    pub fn try_disconnect_with_at(
+        &mut self,
+        reason_code: u8,
+        properties: Vec<Property>,
+        now: Instant,
+    ) -> Result<(), MqttClientError> {
+        self.mqtt_engine
+            .try_disconnect_with_at(reason_code, properties, now)
     }
 
     /// All queued MQTT plaintext and encrypted TLS records have been drained.
@@ -225,12 +274,27 @@ impl TlsMqttEngine {
         self.mqtt_engine.try_send_ping()
     }
 
+    /// Send a ping at the caller's monotonic timestamp.
+    pub fn try_send_ping_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.mqtt_engine.try_send_ping_at(now)
+    }
+
     pub fn try_auth(
         &mut self,
         reason_code: u8,
-        properties: Vec<crate::mqtt_serde::mqttv5::common::properties::Property>,
+        properties: Vec<Property>,
     ) -> Result<(), MqttClientError> {
         self.mqtt_engine.try_auth(reason_code, properties)
+    }
+
+    /// Send an MQTT AUTH packet at the caller's monotonic timestamp.
+    pub fn try_auth_at(
+        &mut self,
+        reason_code: u8,
+        properties: Vec<Property>,
+        now: Instant,
+    ) -> Result<(), MqttClientError> {
+        self.mqtt_engine.try_auth_at(reason_code, properties, now)
     }
 
     pub fn take_events(&mut self) -> Vec<MqttEvent> {
