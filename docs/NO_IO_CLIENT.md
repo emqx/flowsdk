@@ -175,9 +175,14 @@ Construct `TlsMqttEngine::new_at(options, server_name, config, now)`. Call
 `handle_tick_at`, and write bytes from `take_socket_data`. Keep any unwritten
 tail across short socket writes. Process the events returned by each tick;
 `take_events` can also collect events immediately after a read. A successful
-CONNACK marks the MQTT connection established. Use the same monotonic clock for
-all `_at` calls. Rustls uses the time provider in `ClientConfig` for certificate
-validation.
+CONNACK marks the MQTT connection established. With a caller-owned clock, use
+the `_at` methods for MQTT commands and lifecycle changes as well. For example,
+`publish_at(command, now)`, `subscribe_at(command, now)`, and
+`handle_connection_lost_at(now)` can all use the same paused timestamp as the
+next tick. The convenience methods `publish`, `subscribe`, and
+`handle_connection_lost` sample the host clock. For commands accessed through
+`engine_mut()`, use their `_at` forms too. Rustls uses the time provider in
+`ClientConfig` for certificate validation.
 
 For a protocol that owns its own plaintext framing, use `TlsRecordEngine`.
 Advance the encrypted input by the count returned by `handle_socket_data`,
