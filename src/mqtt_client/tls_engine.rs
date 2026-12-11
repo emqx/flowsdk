@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::{Read, Write};
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::ClientConfig;
 
 use super::commands::{PublishCommand, SubscribeCommand, UnsubscribeCommand};
 use super::engine::{MqttEngine, MqttEvent};
 use super::error::MqttClientError;
 use super::opts::MqttClientOptions;
+use super::tls_records::TlsRecordEngine;
 
 /// A "Sans-I/O" MQTT over TLS protocol engine.
 ///
@@ -18,12 +19,7 @@ use super::opts::MqttClientOptions;
 /// to provide a complete MQTT-over-TLS implementation that does not perform any direct I/O.
 pub struct TlsMqttEngine {
     mqtt_engine: MqttEngine,
-    tls_connection: ClientConnection,
-    tls_config: Arc<ClientConfig>,
-    server_name: ServerName<'static>,
-
-    // Buffer for plaintext data from TLS engine to be fed into MQTT engine
-    incoming_plaintext: Vec<u8>,
+    tls: TlsRecordEngine,
     outgoing_plaintext: Vec<u8>,
 }
 
@@ -33,43 +29,50 @@ impl TlsMqttEngine {
         server_name: &str,
         config: Arc<ClientConfig>,
     ) -> Result<Self, MqttClientError> {
-        let mqtt_engine = MqttEngine::new(options);
+        Self::new_at(options, server_name, config, Instant::now())
+    }
 
+    /// Construct the MQTT clock at the caller's monotonic origin. Rustls uses
+    /// the supplied configuration for certificate verification and its time source.
+    pub fn new_at(
+        options: MqttClientOptions,
+        server_name: &str,
+        config: Arc<ClientConfig>,
+        now: Instant,
+    ) -> Result<Self, MqttClientError> {
+        let mqtt_engine = MqttEngine::try_new_at(options, now)?;
         let server_name = ServerName::try_from(server_name)
             .map_err(|e| MqttClientError::InternalError {
-                message: format!("Invalid server name: {}", e),
+                message: format!("Invalid server name: {e}"),
             })?
             .to_owned();
-
-        let tls_connection =
-            ClientConnection::new(config.clone(), server_name.clone()).map_err(|e| {
-                MqttClientError::InternalError {
-                    message: format!("Failed to create TLS connection: {}", e),
-                }
-            })?;
-
+        let tls = TlsRecordEngine::new(server_name, config).map_err(|e| {
+            MqttClientError::InternalError {
+                message: format!("Failed to create TLS connection: {e}"),
+            }
+        })?;
         Ok(Self {
             mqtt_engine,
-            tls_connection,
-            tls_config: config,
-            server_name,
-            incoming_plaintext: Vec::new(),
+            tls,
             outgoing_plaintext: Vec::new(),
         })
     }
 
     /// Start a fresh TLS handshake while retaining the MQTT session/inflight state.
     pub fn reset_for_new_transport(&mut self) -> Result<(), MqttClientError> {
-        self.tls_connection =
-            ClientConnection::new(self.tls_config.clone(), self.server_name.clone()).map_err(
-                |e| MqttClientError::InternalError {
-                    message: e.to_string(),
-                },
-            )?;
-        self.incoming_plaintext.clear();
+        self.reset_for_new_transport_at(self.mqtt_engine.host_now())
+    }
+
+    /// Reset TLS and MQTT together at the supplied time.
+    pub fn reset_for_new_transport_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.mqtt_engine.begin_update(now)?;
+        self.tls
+            .reset_for_new_transport()
+            .map_err(|e| MqttClientError::InternalError {
+                message: e.to_string(),
+            })?;
         self.outgoing_plaintext.clear();
-        self.mqtt_engine.reset_for_new_transport();
-        Ok(())
+        self.mqtt_engine.reset_for_new_transport_at(now)
     }
 
     pub fn handle_connection_lost(&mut self) {
@@ -77,84 +80,79 @@ impl TlsMqttEngine {
     }
 
     /// Feed encrypted data received from the socket into the TLS engine.
-    pub fn handle_socket_data(&mut self, mut data: &[u8]) -> Result<(), MqttClientError> {
-        while !data.is_empty() {
-            let n = self.tls_connection.read_tls(&mut data).map_err(|e| {
-                MqttClientError::InternalError {
-                    message: format!("TLS read error: {}", e),
-                }
-            })?;
-            if n == 0 {
-                break;
-            }
-
-            self.tls_connection.process_new_packets().map_err(|e| {
-                MqttClientError::InternalError {
-                    message: format!("TLS process error: {}", e),
-                }
-            })?;
-            self.drain_plaintext()?;
-        }
-        Ok(())
+    pub fn handle_socket_data(&mut self, data: &[u8]) -> Result<(), MqttClientError> {
+        self.handle_socket_data_at(data, self.mqtt_engine.host_now())
     }
 
-    fn drain_plaintext(&mut self) -> Result<(), MqttClientError> {
-        let mut buf = vec![0u8; 4096];
-        loop {
-            match self.tls_connection.reader().read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let events = self.mqtt_engine.handle_incoming(&buf[..n]);
-                    self.mqtt_engine.defer_events(events);
+    /// Process ciphertext at one caller-supplied MQTT timestamp. Events are
+    /// available through `take_events` or the next tick.
+    pub fn handle_socket_data_at(
+        &mut self,
+        mut data: &[u8],
+        now: Instant,
+    ) -> Result<(), MqttClientError> {
+        self.mqtt_engine.begin_update(now)?;
+        let mut buf = [0; 4096];
+        while !data.is_empty() {
+            let consumed = self.tls.handle_socket_data(data).map_err(|error| {
+                MqttClientError::InternalError {
+                    message: format!("TLS input error: {error}"),
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    return Err(MqttClientError::InternalError {
-                        message: format!("Plaintext read error: {}", e),
-                    })
+            })?;
+            if consumed == 0 {
+                break;
+            }
+            data = &data[consumed..];
+            loop {
+                match self.tls.read_plaintext(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let events = self.mqtt_engine.handle_incoming_at(&buf[..n], now)?;
+                        self.mqtt_engine.defer_events(events);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        return Err(MqttClientError::InternalError {
+                            message: format!("Plaintext read error: {e}"),
+                        })
+                    }
                 }
             }
         }
-
         Ok(())
     }
 
     /// Take encrypted data from the TLS engine to be sent to the socket.
     pub fn take_socket_data(&mut self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let _ = self.tls_connection.write_tls(&mut buf);
-        buf
+        self.tls.take_socket_data()
     }
 
-    /// Drive both engines.
+    /// Drive both engines, tolerating stale host-clock samples.
     pub fn handle_tick(&mut self, now: Instant) -> Vec<MqttEvent> {
-        let mut mqtt_events = Vec::new();
+        self.handle_tick_at(now.max(self.mqtt_engine.host_now()))
+            .unwrap_or_else(|error| vec![MqttEvent::Error(error)])
+    }
 
-        // 1. Process internal plaintext from TLS -> MQTT
-        mqtt_events.extend(self.mqtt_engine.handle_incoming(&self.incoming_plaintext));
-        self.incoming_plaintext.clear();
-
-        mqtt_events.extend(self.mqtt_engine.handle_tick(now));
-
-        // 2. Process outgoing plaintext from MQTT -> TLS
+    /// Drive buffered input, timers and outgoing MQTT at one caller-supplied timestamp.
+    pub fn handle_tick_at(&mut self, now: Instant) -> Result<Vec<MqttEvent>, MqttClientError> {
+        let mut mqtt_events = self.mqtt_engine.handle_incoming_at(&[], now)?;
+        mqtt_events.extend(self.mqtt_engine.handle_tick_at(now)?);
         if self.outgoing_plaintext.is_empty() {
-            self.outgoing_plaintext = self.mqtt_engine.take_outgoing();
+            self.outgoing_plaintext = self.mqtt_engine.take_outgoing_at(now)?;
         }
         if !self.outgoing_plaintext.is_empty() {
-            match self.tls_connection.writer().write(&self.outgoing_plaintext) {
+            match self.tls.write_plaintext(&self.outgoing_plaintext) {
                 Ok(written) => {
                     self.outgoing_plaintext.drain(..written);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => mqtt_events.push(MqttEvent::Error(MqttClientError::InternalError {
                     message: format!("TLS plaintext write failed: {error}"),
                 })),
             }
         }
-
         mqtt_events.extend(self.mqtt_engine.take_events());
-
-        mqtt_events
+        Ok(mqtt_events)
     }
 
     /// Initiate the MQTT connection (sends CONNECT packet).
@@ -162,6 +160,11 @@ impl TlsMqttEngine {
     /// or just to kick off the MQTT level.
     pub fn connect(&mut self) -> Result<(), MqttClientError> {
         self.mqtt_engine.connect()
+    }
+
+    /// Queue MQTT CONNECT at the caller's monotonic timestamp.
+    pub fn connect_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.mqtt_engine.connect_at(now)
     }
 
     pub fn engine(&self) -> &MqttEngine {
@@ -207,7 +210,7 @@ impl TlsMqttEngine {
         !self.is_connected()
             && self.outgoing_plaintext.is_empty()
             && !self.mqtt_engine.has_pending_output()
-            && !self.tls_connection.wants_write()
+            && !self.tls.has_pending_output()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -239,23 +242,43 @@ impl TlsMqttEngine {
 mod tests {
     use super::*;
 
+    fn client_config() -> Arc<ClientConfig> {
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(rustls_openssl::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
     #[test]
     fn test_tls_engine_creation() {
         let options = MqttClientOptions::builder()
             .client_id("test_client")
             .build();
-
-        // No handshake or platform roots are needed to test engine construction.
-        let config = super::super::transport::RustlsTlsConfig::builder()
-            .use_system_roots(false)
-            .build()
-            .to_client_config()
-            .unwrap();
-
-        let engine = TlsMqttEngine::new(options, "localhost", Arc::new(config));
-        assert!(engine.is_ok());
-
-        let engine = engine.unwrap();
+        let engine = TlsMqttEngine::new(options, "localhost", client_config()).unwrap();
         assert!(!engine.is_connected());
+    }
+
+    #[test]
+    fn construction_rejects_zero_event_capacity() {
+        let options = MqttClientOptions::builder().max_event_count(0).build();
+        assert!(matches!(
+            TlsMqttEngine::new_at(options, "localhost", client_config(), Instant::now()),
+            Err(MqttClientError::InvalidConfiguration { .. })
+        ));
+    }
+
+    #[test]
+    fn polling_tls_with_empty_input_keeps_the_handshake_open() {
+        let mut records =
+            TlsRecordEngine::new("localhost".try_into().unwrap(), client_config()).unwrap();
+        assert_eq!(records.handle_socket_data(&[]).unwrap(), 0);
+        assert!(records.has_pending_output() && records.is_handshaking());
+        assert_eq!(
+            records.read_plaintext(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
