@@ -58,7 +58,7 @@ impl<T: TimePoint> MqttEngine<T> {
         Ok(())
     }
 
-    pub(super) fn begin_update(&mut self, now: T) -> Result<(), MqttClientError> {
+    pub(in crate::mqtt_client) fn begin_update(&mut self, now: T) -> Result<(), MqttClientError> {
         if now < self.now {
             return Err(Self::clock_error("timestamp moved backwards"));
         }
@@ -103,7 +103,31 @@ impl<T: TimePoint> MqttEngine<T> {
         now: T,
     ) -> Result<Vec<MqttEvent>, MqttClientError> {
         self.begin_update(now)?;
-        Ok(self.handle_incoming_inner(data))
+        Ok(self.handle_incoming_inner(data, InputAdmission::Whole).1)
+    }
+
+    /// Number of additional bytes the parser can accept, or `usize::MAX` if uncapped.
+    /// Closed input has zero capacity.
+    pub fn incoming_capacity(&self) -> usize {
+        if self.state.input_closed {
+            return 0;
+        }
+        self.options
+            .max_incoming_buffer_bytes
+            .map_or(usize::MAX, |limit| {
+                limit.saturating_sub(self.parser.buffer().len())
+            })
+    }
+
+    /// Accept a prefix that fits the input buffer. Return its length and ordered events.
+    /// Keep the unaccepted tail for the next call. Empty input progresses buffered packets.
+    pub fn handle_incoming_prefix_at(
+        &mut self,
+        data: &[u8],
+        now: T,
+    ) -> Result<(usize, Vec<MqttEvent>), MqttClientError> {
+        self.begin_update(now)?;
+        Ok(self.handle_incoming_inner(data, InputAdmission::Prefix))
     }
 
     /// Run `handle_tick` using caller-supplied monotonic time.
@@ -114,8 +138,18 @@ impl<T: TimePoint> MqttEngine<T> {
 
     /// Run `take_outgoing` using caller-supplied monotonic time.
     pub fn take_outgoing_at(&mut self, now: T) -> Result<Vec<u8>, MqttClientError> {
+        self.take_outgoing_bounded_at(usize::MAX, now)
+    }
+
+    /// Drain up to `max_bytes` in wire order, possibly splitting a packet.
+    /// The caller owns the returned bytes until written. A zero budget drains nothing.
+    pub fn take_outgoing_bounded_at(
+        &mut self,
+        max_bytes: usize,
+        now: T,
+    ) -> Result<Vec<u8>, MqttClientError> {
         self.begin_update(now)?;
-        Ok(self.take_outgoing_inner())
+        Ok(self.take_outgoing_inner(max_bytes))
     }
 
     /// Run `connect` using caller-supplied monotonic time.

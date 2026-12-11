@@ -66,14 +66,19 @@ def check_dependencies(package, features, forbidden, offline):
 
 def check_rust_apis(directory, offline):
     apis = {
-        "std": "MqttClient",
-        "async-client": "TokioAsyncMqttClient",
-        "rustls-tls": "TlsMqttEngine",
-        "quic-proto": "QuicMqttEngine",
-        "protocol-testing": "raw_packet::RawPacketBuilder",
-        "durable-session": "ClientSessionState",
+        "MqttEngine": (),
+        "PortableMqttEngine": (),
+        "PortableNoIoMqttClient": (),
+        "MqttClient": ("std",),
+        "TokioAsyncMqttClient": ("async-client",),
+        "TlsMqttEngine": ("tls-proto", "rustls-tls"),
+        "TlsRecordEngine": ("tls-proto",),
+        "QuicMqttEngine": ("quic-proto",),
+        "raw_packet::RawPacketBuilder": ("protocol-testing",),
+        "ClientSessionState": ("durable-session",),
     }
-    for features in ["alloc", "alloc,shared-payloads", "arbitrary", *(f"alloc,{feature}" for feature in apis)]:
+    gates = sorted({gate for alternatives in apis.values() for gate in alternatives})
+    for features in ["alloc", "alloc,shared-payloads", "arbitrary", *(f"alloc,{gate}" for gate in gates)]:
         artifacts, enabled_features, dependency_dirs = build("flowsdk", features, offline)
         library = next(path for path in artifacts if path.suffix == ".rlib")
         search_paths = [argument for path in dependency_dirs
@@ -82,8 +87,7 @@ def check_rust_apis(directory, offline):
         shutil.copyfile(library, snapshot)
         # rustc compiles an external consumer using the exact production artifact;
         # no dev dependencies or workspace feature unification can enable its API.
-        for feature, api in [("", "MqttEngine"), ("", "PortableMqttEngine"),
-                             ("", "PortableNoIoMqttClient"), *apis.items()]:
+        for api, alternatives in apis.items():
             source = directory / "consumer.rs"
             source.write_text(f"use flowsdk::mqtt_client::{api};\n"
                               f"pub fn require_api(_: Option<{api.split('::')[-1]}>) {{}}\n")
@@ -91,7 +95,7 @@ def check_rust_apis(directory, offline):
                           "--emit=metadata", "-o", directory / "consumer.rmeta",
                           "--extern", f"flowsdk={snapshot}", *search_paths],
                          expect_success=False)
-            enabled = not feature or feature in enabled_features
+            enabled = not alternatives or not enabled_features.isdisjoint(alternatives)
             if enabled and result.returncode:
                 raise RuntimeError(result.stderr)
             if not enabled:
@@ -145,6 +149,7 @@ def main():
     check_dependencies("flowsdk", "std", core_only | {"bytes", "portable-atomic", "critical-section"}, args.offline)
     check_dependencies("flowsdk", "alloc,shared-payloads", core_only | {"serde_json", "portable-atomic", "critical-section"}, args.offline)
     check_dependencies("flowsdk", "default", {"quinn", "quinn-proto", "rustls", "tokio-rustls"}, args.offline)
+    check_dependencies("flowsdk", "tls-proto", {"tokio", "tokio-rustls", "aws-lc-rs", "ring", "rustls-openssl"}, args.offline)
     check_dependencies("flowsdk_ffi", "", transports | {"uniffi", "uniffi_macros"}, args.offline)
     # Keep the accepted basic-toml maintenance advisory confined to tooling.
     generator_deps = {"uniffi_bindgen", "askama", "askama_derive", "basic-toml"}

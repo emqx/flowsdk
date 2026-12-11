@@ -30,6 +30,24 @@ Output draining also progresses buffered protocol responses and queued publicati
 If application-event capacity pauses parsing, consume the events and call
 `handle_incoming(&[])` to process buffered input without waiting for another read.
 
+For budgeted I/O, call `handle_incoming_prefix_at(bytes, now)` and advance your
+read offset by the returned byte count. Process the events returned alongside it.
+`incoming_capacity()` reports room for additional input. If capacity reaches
+zero while connected, drain pending output and process buffered input with an
+empty slice before reading again. A packet that needs more room than the
+configured input limit produces a `BufferFull` error and a disconnect.
+A zero input limit reports this error even on an empty prefix call.
+
+`take_outgoing_bounded_at(max_bytes, now)` returns at most that many wire bytes.
+It can split one packet or combine several. A zero budget leaves output pending.
+Keep the returned bytes and a write offset across short writes or `WouldBlock`.
+As with `take_outgoing_at`, collect events generated during the drain with
+`take_events()`. Both bounded methods accept the caller’s monotonic clock.
+Read boundaries can affect when work becomes eligible. For example, when
+CONNACK arrives in its own read, a queued PUBLISH can enter the output stream
+before an acknowledgement for a later inbound PUBLISH. Both APIs follow the
+same scheduling rules.
+
 EOF is a lost connection. Discard the transport's unwritten tail and call
 `handle_connection_lost()`. The engine discards old wire bytes, partial input and
 connection-scoped aliases, while retaining accepted queued publications and eligible
@@ -143,6 +161,32 @@ wire buffers and event queues.
 - AUTH requires the CONNECT authentication method and a client AUTH reason (0x18
   or 0x19). A broker-sent successful AUTH uses reason zero.
 - `NoIoMqttClient` is `Send + Sync`; mutations still require exclusive access.
+
+## Caller-driven TLS
+
+Enable `tls-proto` with default features disabled to use Rustls on `std` with
+your own I/O loop. Supply an `Arc<rustls::ClientConfig>` built with your trust
+roots and explicit crypto provider (for example, ring or rustls-openssl), and
+the expected server name. The `rustls-tls` feature also exposes the Tokio client.
+
+Construct `TlsMqttEngine::new_at(options, server_name, config, now)`. Call
+`connect_at(now)` to start MQTT. Feed ciphertext through
+`handle_socket_data_at`, drive pending work and MQTT deadlines with
+`handle_tick_at`, and write bytes from `take_socket_data`. Keep any unwritten
+tail across short socket writes. Process the events returned by each tick;
+`take_events` can also collect events immediately after a read. A successful
+CONNACK marks the MQTT connection established. Use the same monotonic clock for
+all `_at` calls. Rustls uses the time provider in `ClientConfig` for certificate
+validation.
+
+For a protocol that owns its own plaintext framing, use `TlsRecordEngine`.
+Advance the encrypted input by the count returned by `handle_socket_data`,
+drain `read_plaintext` into a nonempty buffer, and retry the remaining ciphertext.
+`WouldBlock` means more records are needed. `Ok(0)` means the peer sent
+`close_notify`; stop reading. A TLS processing error ends the connection attempt.
+Wait for `is_handshaking()` to become false before starting an authenticated
+application handshake, then check `alpn_protocol()` if the protocol uses ALPN.
+`write_plaintext` returns the number of bytes accepted.
 
 ## Examples
 
