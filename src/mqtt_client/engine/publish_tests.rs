@@ -56,6 +56,31 @@ fn publish_moves_owned_topic_and_payload_into_inflight() {
 }
 
 #[test]
+fn draining_a_publish_prefix_frees_output_byte_capacity() {
+    let options = MqttClientOptions::builder()
+        .client_id("bounded")
+        .max_outgoing_buffer_bytes(128)
+        .build();
+    let mut engine = MqttEngine::new(options);
+    connect(&mut engine, vec![]);
+    let publish = || PublishCommand::simple("t", vec![42; 60], 0, false);
+    engine.publish(publish()).unwrap();
+    assert!(matches!(
+        engine.publish(publish()),
+        Err(MqttClientError::BufferFull { .. })
+    ));
+    assert_eq!(
+        engine
+            .take_outgoing_bounded_at(48, Instant::now())
+            .unwrap()
+            .len(),
+        48
+    );
+    assert!(engine.has_pending_output());
+    engine.publish(publish()).unwrap();
+}
+
+#[test]
 fn validated_encoding_and_single_output_keep_their_allocation() {
     let mut engine = MqttEngine::new(MqttClientOptions::default());
     connect(&mut engine, vec![]);
@@ -68,7 +93,16 @@ fn validated_encoding_and_single_output_keep_their_allocation() {
     engine.state.queued_bytes = encoded.len();
     engine.priority_queue.enqueue(128, packet);
     engine.process_queue_with_encoding(Some(encoded));
-    assert_eq!(engine.outgoing_buffer.front().unwrap().as_ptr(), pointer);
+    assert_eq!(
+        engine
+            .outgoing_buffer
+            .front()
+            .unwrap()
+            .as_slices()
+            .0
+            .as_ptr(),
+        pointer
+    );
     assert_eq!(engine.state.queued_bytes, 0);
     let output = engine.take_outgoing();
     assert_eq!(output.as_ptr(), pointer);
