@@ -107,7 +107,7 @@ impl Protocol for flowsdk::mqtt_client::TlsMqttEngine {
         .map(|_| ())
     }
     fn disconnect(&mut self) -> Result<(), MqttClientError> {
-        self.disconnect()
+        self.disconnect_and_close()
     }
 }
 

@@ -184,6 +184,16 @@ next tick. The convenience methods `publish`, `subscribe`, and
 `engine_mut()`, use their `_at` forms too. Rustls uses the time provider in
 `ClientConfig` for certificate validation.
 
+`TlsMqttEngine::disconnect()` requests an MQTT-only disconnect. To close TLS
+as well, call `disconnect_and_close()` or `disconnect_and_close_at(now)`.
+If DISCONNECT cannot be queued, handle the error and retry after draining
+output. On success, stop issuing commands and continue driving ticks and TLS
+input. The engine passes the remaining MQTT bytes, including DISCONNECT on
+an established session, to Rustls before queuing `close_notify`. Close the
+socket's write side once `disconnect_complete()` is true and every byte
+returned by `take_socket_data()` has been written. Use
+`reset_for_new_transport_at(now)` before starting a new connection.
+
 For a protocol that owns its own plaintext framing, use `TlsRecordEngine`.
 Advance the encrypted input by the count returned by `handle_socket_data`,
 drain `read_plaintext` into a nonempty buffer, and retry the remaining ciphertext.
@@ -192,6 +202,39 @@ drain `read_plaintext` into a nonempty buffer, and retry the remaining ciphertex
 Wait for `is_handshaking()` to become false before starting an authenticated
 application handshake, then check `alpn_protocol()` if the protocol uses ALPN.
 `write_plaintext` returns the number of bytes accepted.
+
+Once `write_plaintext` has accepted the final byte, call `queue_close_notify()`
+to stop further writes and schedule the alert. Keep driving the handshake
+even when `has_pending_output()` is false and the client is waiting for input.
+Rustls encrypts the buffered plaintext before the engine queues the alert.
+For explicit retry control, `send_close_notify()` returns `WouldBlock` during
+the handshake and requires a retry after it completes.
+
+Drain ciphertext with `take_socket_data()` while `has_pending_output()` is true.
+Keep any unwritten tail across short socket writes or `WouldBlock`. Close the
+socket's write side once `close_complete()` is true and the caller's write
+buffer is empty.
+
+For a forceful close, `TlsMqttEngine::force_close` and
+`TlsRecordEngine::force_close` consume the engine and discard pending work.
+`TlsMqttEngine` drops the local session and skips MQTT DISCONNECT. Pass the
+unwritten tail of any previously extracted ciphertext, or `&[]` if all bytes
+have been written. On a nonblocking socket, try the returned bytes once.
+
+```rust
+use std::io::Write;
+
+if let Some(close) = engine.force_close(&pending[offset..]) {
+    let _ = socket.write(&close);
+}
+drop(socket);
+```
+
+The peer can authenticate `close_notify` only after all earlier TLS records.
+During the handshake, or if Rustls or the caller still holds unwritten
+ciphertext, `force_close` returns `None`. Close the socket immediately in
+that case, and also after a short write or `WouldBlock`. The peer may
+observe an unexpected EOF.
 
 ## Examples
 

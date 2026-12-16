@@ -22,6 +22,7 @@ pub struct TlsMqttEngine {
     mqtt_engine: MqttEngine,
     tls: TlsRecordEngine,
     outgoing_plaintext: Vec<u8>,
+    closing: bool,
 }
 
 impl TlsMqttEngine {
@@ -56,6 +57,7 @@ impl TlsMqttEngine {
             mqtt_engine,
             tls,
             outgoing_plaintext: Vec::new(),
+            closing: false,
         })
     }
 
@@ -73,6 +75,7 @@ impl TlsMqttEngine {
                 message: e.to_string(),
             })?;
         self.outgoing_plaintext.clear();
+        self.closing = false;
         self.mqtt_engine.reset_for_new_transport_at(now)
     }
 
@@ -133,6 +136,14 @@ impl TlsMqttEngine {
         self.tls.take_socket_data()
     }
 
+    /// Drop the MQTT session and queued commands without sending DISCONNECT.
+    /// Pass any unwritten ciphertext from `take_socket_data`. If a TLS close is
+    /// available, try one nonblocking write, then close the socket immediately.
+    /// See [`TlsRecordEngine::force_close`].
+    pub fn force_close(self, unwritten: &[u8]) -> Option<Vec<u8>> {
+        self.tls.force_close(unwritten)
+    }
+
     /// Drive both engines, tolerating stale host-clock samples.
     pub fn handle_tick(&mut self, now: Instant) -> Vec<MqttEvent> {
         self.handle_tick_at(now.max(self.mqtt_engine.host_now()))
@@ -157,6 +168,9 @@ impl TlsMqttEngine {
                 })),
             }
         }
+        if self.closing && self.plaintext_drained() {
+            self.tls.queue_close_notify();
+        }
         mqtt_events.extend(self.mqtt_engine.take_events());
         Ok(mqtt_events)
     }
@@ -165,25 +179,37 @@ impl TlsMqttEngine {
     /// This should be called after the TLS handshake is potentially complete,
     /// or just to kick off the MQTT level.
     pub fn connect(&mut self) -> Result<(), MqttClientError> {
-        self.mqtt_engine.connect()
+        self.command_engine()?.connect()
     }
 
     /// Queue MQTT CONNECT at the caller's monotonic timestamp.
     pub fn connect_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
-        self.mqtt_engine.connect_at(now)
+        self.command_engine()?.connect_at(now)
     }
 
     pub fn engine(&self) -> &MqttEngine {
         &self.mqtt_engine
     }
 
+    /// Direct access bypasses the TLS shutdown checks. Stop issuing commands
+    /// after [`Self::disconnect_and_close`] until the transport is reset.
     pub fn engine_mut(&mut self) -> &mut MqttEngine {
         &mut self.mqtt_engine
     }
 
+    fn command_engine(&mut self) -> Result<&mut MqttEngine, MqttClientError> {
+        if self.closing {
+            return Err(MqttClientError::InvalidState {
+                expected: "open TLS write side".into(),
+                actual: "TLS shutdown requested".into(),
+            });
+        }
+        Ok(&mut self.mqtt_engine)
+    }
+
     // Delegation methods
     pub fn publish(&mut self, command: PublishCommand) -> Result<Option<u16>, MqttClientError> {
-        self.mqtt_engine.publish(command)
+        self.command_engine()?.publish(command)
     }
 
     /// Publish at the caller's monotonic timestamp.
@@ -192,11 +218,11 @@ impl TlsMqttEngine {
         command: PublishCommand,
         now: Instant,
     ) -> Result<Option<u16>, MqttClientError> {
-        self.mqtt_engine.publish_at(command, now)
+        self.command_engine()?.publish_at(command, now)
     }
 
     pub fn subscribe(&mut self, command: SubscribeCommand) -> Result<u16, MqttClientError> {
-        self.mqtt_engine.subscribe(command)
+        self.command_engine()?.subscribe(command)
     }
 
     /// Subscribe at the caller's monotonic timestamp.
@@ -205,11 +231,11 @@ impl TlsMqttEngine {
         command: SubscribeCommand,
         now: Instant,
     ) -> Result<u16, MqttClientError> {
-        self.mqtt_engine.subscribe_at(command, now)
+        self.command_engine()?.subscribe_at(command, now)
     }
 
     pub fn unsubscribe(&mut self, command: UnsubscribeCommand) -> Result<u16, MqttClientError> {
-        self.mqtt_engine.unsubscribe(command)
+        self.command_engine()?.unsubscribe(command)
     }
 
     /// Unsubscribe at the caller's monotonic timestamp.
@@ -218,7 +244,7 @@ impl TlsMqttEngine {
         command: UnsubscribeCommand,
         now: Instant,
     ) -> Result<u16, MqttClientError> {
-        self.mqtt_engine.unsubscribe_at(command, now)
+        self.command_engine()?.unsubscribe_at(command, now)
     }
 
     pub fn disconnect(&mut self) -> Result<(), MqttClientError> {
@@ -228,6 +254,21 @@ impl TlsMqttEngine {
     /// Queue MQTT DISCONNECT at the caller's monotonic timestamp.
     pub fn disconnect_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
         self.mqtt_engine.disconnect_at(now)
+    }
+
+    /// Request MQTT disconnect followed by TLS `close_notify`. Keep driving
+    /// ticks, handshake input and socket writes until [`Self::disconnect_complete`]
+    /// and the caller's write buffer is empty.
+    pub fn disconnect_and_close(&mut self) -> Result<(), MqttClientError> {
+        self.disconnect_and_close_at(self.mqtt_engine.host_now())
+    }
+
+    /// Request MQTT and TLS shutdown at the caller's monotonic timestamp.
+    /// If MQTT rejects the disconnect, the TLS write side stays open.
+    pub fn disconnect_and_close_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
+        self.disconnect_at(now)?;
+        self.closing = true;
+        Ok(())
     }
 
     pub fn try_disconnect(&mut self) -> Result<(), MqttClientError> {
@@ -254,12 +295,17 @@ impl TlsMqttEngine {
             .try_disconnect_with_at(reason_code, properties, now)
     }
 
-    /// All queued MQTT plaintext and encrypted TLS records have been drained.
+    fn plaintext_drained(&self) -> bool {
+        self.outgoing_plaintext.is_empty() && !self.mqtt_engine.has_pending_output()
+    }
+
+    /// All queued MQTT plaintext and TLS records, including any requested
+    /// close alert, have been drained into the caller's write buffer.
     pub fn disconnect_complete(&self) -> bool {
-        !self.is_connected()
-            && self.outgoing_plaintext.is_empty()
-            && !self.mqtt_engine.has_pending_output()
-            && !self.tls.has_pending_output()
+        if self.closing {
+            return self.tls.close_complete();
+        }
+        !self.is_connected() && self.plaintext_drained() && !self.tls.has_pending_output()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -271,12 +317,12 @@ impl TlsMqttEngine {
     }
 
     pub fn try_send_ping(&mut self) -> Result<(), MqttClientError> {
-        self.mqtt_engine.try_send_ping()
+        self.command_engine()?.try_send_ping()
     }
 
     /// Send a ping at the caller's monotonic timestamp.
     pub fn try_send_ping_at(&mut self, now: Instant) -> Result<(), MqttClientError> {
-        self.mqtt_engine.try_send_ping_at(now)
+        self.command_engine()?.try_send_ping_at(now)
     }
 
     pub fn try_auth(
@@ -284,7 +330,7 @@ impl TlsMqttEngine {
         reason_code: u8,
         properties: Vec<Property>,
     ) -> Result<(), MqttClientError> {
-        self.mqtt_engine.try_auth(reason_code, properties)
+        self.command_engine()?.try_auth(reason_code, properties)
     }
 
     /// Send an MQTT AUTH packet at the caller's monotonic timestamp.
@@ -294,7 +340,8 @@ impl TlsMqttEngine {
         properties: Vec<Property>,
         now: Instant,
     ) -> Result<(), MqttClientError> {
-        self.mqtt_engine.try_auth_at(reason_code, properties, now)
+        self.command_engine()?
+            .try_auth_at(reason_code, properties, now)
     }
 
     pub fn take_events(&mut self) -> Vec<MqttEvent> {
