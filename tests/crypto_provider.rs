@@ -308,6 +308,28 @@ mod sans_io {
         assert!(client.force_close(&[]).is_none());
     }
 
+    fn drive_handshake(
+        client: &mut TlsRecordEngine,
+        server: &mut ServerConnection,
+    ) -> std::io::Result<()> {
+        // A HelloRetryRequest can precede the flight carrying the certificate.
+        for _ in 0..10 {
+            deliver_client_records(client, server);
+            let mut flight = Vec::new();
+            server.write_tls(&mut flight).unwrap();
+            let mut input = flight.as_slice();
+            while !input.is_empty() {
+                let used = client.handle_socket_data(input)?;
+                assert!(used > 0);
+                input = &input[used..];
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("TLS handshake did not finish in ten exchanges");
+    }
+
     #[test]
     fn authenticated_records_carry_arbitrary_plaintext_in_both_directions() {
         let (mut config, mut server) = configs(rustls_openssl::default_provider(), true);
@@ -317,26 +339,7 @@ mod sans_io {
         let mut client =
             TlsRecordEngine::new("127.0.0.1".try_into().unwrap(), Arc::new(config)).unwrap();
         assert_eq!(client.alpn_protocol(), None);
-        for _ in 0..10 {
-            let flight = client.take_socket_data();
-            let mut input = flight.as_slice();
-            while !input.is_empty() {
-                assert!(server.read_tls(&mut input).unwrap() > 0);
-                server.process_new_packets().unwrap();
-            }
-            let mut flight = Vec::new();
-            server.write_tls(&mut flight).unwrap();
-            let mut input = flight.as_slice();
-            while !input.is_empty() {
-                let used = client.handle_socket_data(input).unwrap();
-                assert!(used > 0);
-                input = &input[used..];
-            }
-            if !client.is_handshaking() && !server.is_handshaking() {
-                break;
-            }
-        }
-        assert!(!client.is_handshaking() && !server.is_handshaking());
+        drive_handshake(&mut client, &mut server).unwrap();
         assert_eq!(client.alpn_protocol(), Some(b"h2".as_slice()));
 
         assert_eq!(client.write_plaintext(b"hello").unwrap(), 5);
@@ -462,15 +465,15 @@ mod sans_io {
         let mut server = ServerConnection::new(Arc::new(server)).unwrap();
         let mut client =
             TlsRecordEngine::new("localhost".try_into().unwrap(), Arc::new(config)).unwrap();
-        server
-            .read_tls(&mut client.take_socket_data().as_slice())
-            .unwrap();
-        server.process_new_packets().unwrap();
         server.writer().write_all(b"application data").unwrap();
-        let mut reply = Vec::new();
-        server.write_tls(&mut reply).unwrap();
-        let error = client.handle_socket_data(&reply).unwrap_err();
+        let error = drive_handshake(&mut client, &mut server).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            error.get_ref().unwrap().downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
         assert!(client.read_plaintext(&mut [0; 16]).is_err());
         client.reset_for_new_transport().unwrap();
         assert!(client.is_handshaking() && client.has_pending_output());
