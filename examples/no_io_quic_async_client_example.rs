@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/quic_tls.rs"]
+mod quic_tls;
+
 use flowsdk::mqtt_client::commands::PublishCommand;
 use flowsdk::mqtt_client::engine::{MqttEvent, QuicMqttEngine};
 use flowsdk::mqtt_client::opts::MqttClientOptions;
@@ -88,28 +91,12 @@ impl Future for ProtocolDriver {
 
 /// Demonstrates how to use the QuicMqttEngine as a non-tokio async driver.
 pub fn run_example(exit_when_rcvd: bool) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "quic-proto-openssl")]
-    let _ = rustls_openssl::default_provider().install_default();
-    #[cfg(not(feature = "quic-proto-openssl"))]
-    // Keep the ring backend; rustls deprecates it for lacking post-quantum support.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mqtt_opts = MqttClientOptions::builder()
         .client_id("no-io-quic-async-client")
         .peer("broker.emqx.io:14567")
         .build();
 
-    let mut root_store = rustls::RootCertStore::empty();
-    let native_certs = rustls_native_certs::load_native_certs();
-    if let Some(error) = native_certs.errors.into_iter().next() {
-        return Err(error.into());
-    }
-    for cert in native_certs.certs {
-        root_store.add(cert).ok();
-    }
-    let crypto = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let crypto = quic_tls::client_config()?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.set_nonblocking(true)?;
