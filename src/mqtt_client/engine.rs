@@ -1007,6 +1007,11 @@ impl<T: TimePoint> MqttEngine<T> {
             .map_err(MqttClientError::from)?
             .len()
             .max(6);
+        // CONNECT is usually drained on its own. Grow normally if later
+        // traffic needs more than one slot.
+        if self.outgoing_buffer.capacity() == 0 {
+            self.outgoing_buffer.reserve_exact(1);
+        }
         self.enqueue_packet_inner(packet)?;
         // An interrupted handshake may already own deferred replay entries.
         // Keep them until CONNACK resolves the session, refreshing live entries
@@ -5142,8 +5147,10 @@ mod tests {
             .max_outgoing_packet_count(2)
             .build();
         let mut engine = MqttEngine::new(options);
+        assert_eq!(engine.outgoing_buffer.capacity(), 0);
+        establish_connection(&mut engine);
+        assert_eq!(engine.outgoing_buffer.capacity(), 1);
 
-        // Manually enqueue packets (simulate CONNECT, etc.)
         let packet = MqttPacket::PingReq5(pingreqv5::MqttPingReq::new());
 
         // 1. Fill buffer
