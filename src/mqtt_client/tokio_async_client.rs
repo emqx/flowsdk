@@ -265,7 +265,6 @@ pub trait TokioMqttEventHandler: Send + Sync {
 }
 
 /// Commands that can be sent to the async worker
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum TokioClientCommand {
     PublishTracked(tracked::TrackedCommand),
@@ -327,8 +326,8 @@ enum TokioClientCommand {
         reason_code: u8,
         properties: Vec<Property>,
     },
-    /// Send a raw MQTT packet
-    SendPacket(MqttPacket),
+    /// Box raw packets to keep every command queue slot small.
+    SendPacket(Box<MqttPacket>),
 }
 
 /// Configuration for the tokio async client
@@ -1554,7 +1553,7 @@ impl TokioAsyncMqttClient {
 
     /// Send a raw MQTT packet to the broker (non-blocking)
     pub async fn send_packet(&self, packet: MqttPacket) -> io::Result<()> {
-        self.send_command(TokioClientCommand::SendPacket(packet))
+        self.send_command(TokioClientCommand::SendPacket(Box::new(packet)))
             .await
     }
 
