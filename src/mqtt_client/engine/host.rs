@@ -6,7 +6,9 @@ impl MqttEngine<Instant> {
     pub fn new(options: MqttClientOptions) -> Self {
         Self::new_at(options, Instant::now())
     }
+}
 
+impl<O: EngineConfig> MqttEngine<Instant, O> {
     pub(in crate::mqtt_client) fn host_now(&self) -> Instant {
         Instant::now().max(self.now)
     }

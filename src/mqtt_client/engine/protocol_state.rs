@@ -90,7 +90,7 @@ fn invalid(field: &str, reason: &str) -> MqttClientError {
     }
 }
 
-impl<T: TimePoint> MqttEngine<T> {
+impl<T: TimePoint, O: EngineConfig> MqttEngine<T, O> {
     fn received_key(&self, key: (Option<u64>, u16)) -> Option<(Option<u64>, u16)> {
         if self.state.received.contains_key(&key) {
             Some(key)
@@ -222,7 +222,9 @@ impl<T: TimePoint> MqttEngine<T> {
                     self.state.subscription_ids_available = *v != 0
                 }
                 TopicAliasMaximum(v) => self.state.outgoing_alias_maximum = *v,
-                AssignedClientIdentifier(v) if !v.is_empty() => self.options.client_id = v.clone(),
+                AssignedClientIdentifier(v) if !v.is_empty() => {
+                    self.options.local.set_client_id(v.clone())
+                }
                 SessionExpiryInterval(v) => self.state.session_expiry = *v,
                 AssignedClientIdentifier(_) => {
                     return Err(invalid("CONNACK", "Assigned client ID is empty"))
@@ -754,7 +756,7 @@ impl<T: TimePoint> MqttEngine<T> {
     }
 }
 
-impl<T: TimePoint> MqttEngine<T> {
+impl<T: TimePoint, O: EngineConfig> MqttEngine<T, O> {
     pub(super) fn receive_message(
         &mut self,
         mut publish: MqttPublish,
