@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["MqttEvent","OperationKind","QuicZeroRttStatus"],"struct":["MqttEngine","QuicMqttEngine","QuicZeroRttConfig"],"type":["MqttMessage","PortableMqttEngine"]};
+window.SIDEBAR_ITEMS = {"enum":["MqttEvent","OperationKind","QuicZeroRttStatus"],"struct":["MqttEngine","QuicMqttEngine","QuicZeroRttConfig","SharedMqttClientOptions"],"type":["MqttMessage","PortableMqttEngine","SharedMqttEngine"]};

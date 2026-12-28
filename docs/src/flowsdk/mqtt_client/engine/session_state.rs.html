@@ -71,7 +71,7 @@
 <a href=#71 id=71 data-nosnippet>71</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(id))
 <a href=#72 id=72 data-nosnippet>72</a>}
 <a href=#73 id=73 data-nosnippet>73</a>
-<a href=#74 id=74 data-nosnippet>74</a><span class="kw">impl</span>&lt;T: TimePoint&gt; MqttEngine&lt;T&gt; {
+<a href=#74 id=74 data-nosnippet>74</a><span class="kw">impl</span>&lt;T: TimePoint, O: EngineConfig&gt; MqttEngine&lt;T, O&gt; {
 <a href=#75 id=75 data-nosnippet>75</a>    <span class="doccomment">/// Capture an owned, serializable checkpoint without changing the engine.
 <a href=#76 id=76 data-nosnippet>76</a>    ///
 <a href=#77 id=77 data-nosnippet>77</a>    /// Requires a nonempty client ID and session tracking. Includes accepted
@@ -86,7 +86,7 @@
 <a href=#86 id=86 data-nosnippet>86</a>    /// retry or stop. Incoming application work must be durably accepted with
 <a href=#87 id=87 data-nosnippet>87</a>    /// its checkpoint; application events themselves are not stored here.
 <a href=#88 id=88 data-nosnippet>88</a>    </span><span class="kw">pub fn </span>snapshot_session(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;ClientSessionState, MqttClientError&gt; {
-<a href=#89 id=89 data-nosnippet>89</a>        <span class="kw">if </span><span class="self">self</span>.options.sessionless || <span class="self">self</span>.options.client_id.is_empty() {
+<a href=#89 id=89 data-nosnippet>89</a>        <span class="kw">if </span><span class="self">self</span>.options.sessionless || <span class="self">self</span>.options.local.client_id().is_empty() {
 <a href=#90 id=90 data-nosnippet>90</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(invalid(
 <a href=#91 id=91 data-nosnippet>91</a>                <span class="string">"Checkpointing requires session tracking and a client ID"</span>,
 <a href=#92 id=92 data-nosnippet>92</a>            ));
@@ -137,7 +137,7 @@
 <a href=#137 id=137 data-nosnippet>137</a>        <span class="prelude-val">Ok</span>(ClientSessionState {
 <a href=#138 id=138 data-nosnippet>138</a>            version: ClientSessionState::VERSION,
 <a href=#139 id=139 data-nosnippet>139</a>            peer: <span class="self">self</span>.options.peer.clone(),
-<a href=#140 id=140 data-nosnippet>140</a>            client_id: <span class="self">self</span>.options.client_id.clone(),
+<a href=#140 id=140 data-nosnippet>140</a>            client_id: <span class="self">self</span>.options.local.client_id().to_string(),
 <a href=#141 id=141 data-nosnippet>141</a>            mqtt_version: <span class="self">self</span>.options.mqtt_version,
 <a href=#142 id=142 data-nosnippet>142</a>            has_session: <span class="self">self</span>.state.has_session,
 <a href=#143 id=143 data-nosnippet>143</a>            session_expiry_interval: <span class="self">self</span>.state.session_expiry,
@@ -190,7 +190,7 @@
 <a href=#190 id=190 data-nosnippet>190</a>            ));
 <a href=#191 id=191 data-nosnippet>191</a>        }
 <a href=#192 id=192 data-nosnippet>192</a>        <span class="kw">if </span>saved.client_id.is_empty()
-<a href=#193 id=193 data-nosnippet>193</a>            || saved.client_id != <span class="self">self</span>.options.client_id
+<a href=#193 id=193 data-nosnippet>193</a>            || saved.client_id != <span class="self">self</span>.options.local.client_id()
 <a href=#194 id=194 data-nosnippet>194</a>            || saved.peer != <span class="self">self</span>.options.peer
 <a href=#195 id=195 data-nosnippet>195</a>            || saved.mqtt_version != <span class="self">self</span>.options.mqtt_version
 <a href=#196 id=196 data-nosnippet>196</a>            || !<span class="macro">matches!</span>(saved.mqtt_version, <span class="number">3</span>..=<span class="number">5</span>)
