@@ -1044,7 +1044,7 @@ impl TokioClientWorker {
                 reason_code,
                 properties,
             } => self.engine.auth(reason_code, properties),
-            TokioClientCommand::SendPacket(packet) => match packet {
+            TokioClientCommand::SendPacket(packet) => match *packet {
                 MqttPacket::PubAck5(p) => {
                     self.engine.puback(p.packet_id, p.reason_code, p.properties)
                 }
