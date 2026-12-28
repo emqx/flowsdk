@@ -175,6 +175,12 @@ impl PublishResult {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PingResult {
+    // PINGRESP has no variable header or payload, just the fact that we received it
+    pub success: bool,
+}
+
 #[cfg(test)]
 mod publish_result_tests {
     use super::PublishResult;
@@ -193,10 +199,4 @@ mod publish_result_tests {
         assert!(result(0x10).is_success());
         assert!(!result(0x80).is_success());
     }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct PingResult {
-    // PINGRESP has no variable header or payload, just the fact that we received it
-    pub success: bool,
 }

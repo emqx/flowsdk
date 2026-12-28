@@ -2,6 +2,7 @@
 
 use super::*;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -143,7 +144,7 @@ async fn qos0_reservation_preserves_ownership_cancellation_and_queue_closure() {
     };
     assert_eq!(buffers(&recovered), addresses);
     {
-        let mut waiting = Box::pin(publisher.reserve());
+        let mut waiting = pin!(publisher.reserve());
         assert!(futures::poll!(waiting.as_mut()).is_pending());
     }
     drop(fixture.commands.try_recv().unwrap());
@@ -282,7 +283,7 @@ async fn cancelling_reservation_and_dropping_permit_release_capacity() {
         .try_publish_tracked(command(), deadline)
         .unwrap();
     {
-        let mut cancelled = Box::pin(fixture.client.reserve_publish_tracked());
+        let mut cancelled = pin!(fixture.client.reserve_publish_tracked());
         assert!(futures::poll!(cancelled.as_mut()).is_pending());
     }
     drop(fixture.commands.try_recv().unwrap());
@@ -415,9 +416,9 @@ async fn confirmation_and_write_progress_only_wake_their_own_waiters() {
         let mut operation = PublishOperation::new(receipt.clone());
         let drain = operation.drain_receipt();
         let other_drain = drain.clone();
-        let mut confirmation = Box::pin(operation.wait());
-        let mut writing = Box::pin(drain.drain_through(deadline));
-        let mut other_writing = Box::pin(other_drain.drain_through(deadline));
+        let mut confirmation = pin!(operation.wait());
+        let mut writing = pin!(drain.drain_through(deadline));
+        let mut other_writing = pin!(other_drain.drain_through(deadline));
         let confirms = Arc::new(WakeCount::default());
         let writes = Arc::new(WakeCount::default());
         let other_writes = Arc::new(WakeCount::default());
