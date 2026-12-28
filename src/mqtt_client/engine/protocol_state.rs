@@ -293,6 +293,19 @@ impl<T: TimePoint> MqttEngine<T> {
         self.state.deadlines.retain(|(_, pid), _| *pid != Some(id));
     }
 
+    pub(super) fn finish_subscription(&mut self, id: u16) {
+        self.inflight_queue.acknowledge(id);
+        self.finish_operation(id);
+
+        // A subscriber may stay idle for the rest of the connection. Keep
+        // capacity for active exchanges and for the frequent publish ACK path.
+        if self.state.reserved.is_empty() && self.state.deadlines.is_empty() {
+            self.state.reserved = HashSet::new();
+            self.state.deadlines = HashMap::new();
+            self.inflight_queue.release_idle_storage();
+        }
+    }
+
     pub(super) fn check_deadlines(&mut self, now: T) {
         let expired: Vec<_> = self
             .state

@@ -1769,8 +1769,7 @@ impl<T: TimePoint> MqttEngine<T> {
                 )
             }
             MqttPacket::SubAck5(ack) => {
-                self.inflight_queue.acknowledge(ack.packet_id);
-                self.finish_operation(ack.packet_id);
+                self.finish_subscription(ack.packet_id);
                 events.push(MqttEvent::Subscribed(SubscribeResult {
                     packet_id: ack.packet_id,
                     reason_codes: ack.reason_codes,
@@ -1778,8 +1777,7 @@ impl<T: TimePoint> MqttEngine<T> {
                 }));
             }
             MqttPacket::SubAck3(ack) => {
-                self.inflight_queue.acknowledge(ack.message_id);
-                self.finish_operation(ack.message_id);
+                self.finish_subscription(ack.message_id);
                 events.push(MqttEvent::Subscribed(SubscribeResult {
                     packet_id: ack.message_id,
                     reason_codes: ack.return_codes,
@@ -1787,8 +1785,7 @@ impl<T: TimePoint> MqttEngine<T> {
                 }));
             }
             MqttPacket::UnsubAck5(ack) => {
-                self.inflight_queue.acknowledge(ack.packet_id);
-                self.finish_operation(ack.packet_id);
+                self.finish_subscription(ack.packet_id);
                 events.push(MqttEvent::Unsubscribed(UnsubscribeResult {
                     packet_id: ack.packet_id,
                     reason_codes: ack.reason_codes,
@@ -1796,8 +1793,7 @@ impl<T: TimePoint> MqttEngine<T> {
                 }));
             }
             MqttPacket::UnsubAck3(ack) => {
-                self.inflight_queue.acknowledge(ack.message_id);
-                self.finish_operation(ack.message_id);
+                self.finish_subscription(ack.message_id);
                 events.push(MqttEvent::Unsubscribed(UnsubscribeResult {
                     packet_id: ack.message_id,
                     reason_codes: Vec::new(),
@@ -5194,6 +5190,44 @@ mod tests {
             .unwrap()
             .1
             .is_empty());
+    }
+
+    #[test]
+    fn subscription_acks_release_idle_storage_without_losing_other_deadlines() {
+        let options = MqttClientOptions::builder()
+            .operation_timeouts(crate::mqtt_client::OperationTimeouts::cloud())
+            .build();
+        let mut engine = MqttEngine::new(options);
+        establish_connection(&mut engine);
+        for topic in ["a", "b"] {
+            engine
+                .subscribe(SubscribeCommand::single(topic, 1))
+                .unwrap();
+        }
+        engine.take_outgoing();
+        engine.handle_incoming(&[0x90, 4, 0, 1, 0, 1]);
+        assert!(engine.state.reserved.contains(&2));
+        assert!(engine.inflight_queue.contains(2));
+        assert!(engine
+            .state
+            .deadlines
+            .contains_key(&(OperationKind::Subscribe, Some(2))));
+
+        engine.handle_incoming(&[0x90, 4, 0, 2, 0, 1]);
+        assert_eq!(engine.state.reserved.capacity(), 0);
+        assert_eq!(engine.state.deadlines.capacity(), 0);
+
+        let id = engine
+            .unsubscribe(UnsubscribeCommand::from_topics(vec!["a".into()]))
+            .unwrap();
+        assert!(engine
+            .state
+            .deadlines
+            .contains_key(&(OperationKind::Unsubscribe, Some(id))));
+        engine.take_outgoing();
+        engine.handle_incoming(&[0xb0, 4, 0, 3, 0, 0]);
+        assert_eq!(engine.state.reserved.capacity(), 0);
+        assert_eq!(engine.state.deadlines.capacity(), 0);
     }
 
     #[test]

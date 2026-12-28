@@ -261,6 +261,13 @@ impl<T: TimePoint> InflightQueue<T> {
         self.publish_quota_used = 0;
     }
 
+    pub(super) fn release_idle_storage(&mut self) {
+        if self.entries.is_empty() {
+            self.admission_order = VecDeque::new();
+            self.deadline_queue = VecDeque::new();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -315,6 +322,22 @@ mod tests {
         assert_eq!(queue.entries.capacity(), 0);
         queue.push(1, create_packet(1), 1).unwrap();
         assert_eq!(queue.acknowledge(1).unwrap().packet_id, 1);
+    }
+
+    #[test]
+    fn idle_storage_release_preserves_live_exchanges_and_allows_reuse() {
+        let mut q = InflightQueue::new(1, 4, Duration::from_secs(5));
+        q.push(1, create_packet(1), 1).unwrap();
+        q.release_idle_storage();
+        assert_eq!(q.snapshot_for_reconnect().len(), 1);
+        assert!(q.next_expiration().is_some());
+        q.acknowledge(1).unwrap();
+        q.release_idle_storage();
+        assert_eq!(q.entries.capacity(), 0);
+        assert_eq!(q.admission_order.capacity(), 0);
+        assert_eq!(q.deadline_queue.capacity(), 0);
+        q.push(2, create_packet(2), 1).unwrap();
+        assert!(q.next_expiration().is_some());
     }
 
     #[test]
