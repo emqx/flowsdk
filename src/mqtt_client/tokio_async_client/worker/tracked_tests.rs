@@ -3,6 +3,7 @@ use super::super::qos1::{Qos1Publisher, Qos1PublisherConfig};
 use super::super::tracked::{PublishOperation, Receipt, TrackedCommand};
 use super::*;
 use crate::mqtt_client::transport::TransportError;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -719,7 +720,7 @@ async fn confirmation_and_cloned_drains_wake_across_threads() {
         let confirmation = tokio::spawn(async move {
             // Dropping a registered waiter must not disturb subsequent waiters.
             {
-                let mut cancelled = Box::pin(operation.wait());
+                let mut cancelled = pin!(operation.wait());
                 assert!(futures::poll!(cancelled.as_mut()).is_pending());
             }
             let mut waiting = Box::pin(operation.wait());
@@ -1099,7 +1100,7 @@ async fn cancelled_wait_keeps_original_confirmation_deadline() {
                 let id = *worker.tracked.keys().next().unwrap();
                 worker.handle_outgoing().await.unwrap();
                 {
-                    let mut wait = Box::pin(operation.wait());
+                    let mut wait = pin!(operation.wait());
                     assert!(futures::poll!(wait.as_mut()).is_pending());
                 }
                 if qos == 2 {
@@ -1150,7 +1151,7 @@ async fn cancelled_wait_preserves_only_timely_broker_rejections() {
             let id = *worker.tracked.keys().next().unwrap();
             worker.handle_outgoing().await.unwrap();
             {
-                let mut wait = Box::pin(operation.wait());
+                let mut wait = pin!(operation.wait());
                 assert!(futures::poll!(wait.as_mut()).is_pending());
             }
             tokio::time::advance(Duration::from_millis(ack_delay_ms)).await;
