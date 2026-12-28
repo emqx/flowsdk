@@ -71,7 +71,7 @@ fn packet_id(
     Ok(Some(id))
 }
 
-impl<T: TimePoint> MqttEngine<T> {
+impl<T: TimePoint, O: EngineConfig> MqttEngine<T, O> {
     /// Capture an owned, serializable checkpoint without changing the engine.
     ///
     /// Requires a nonempty client ID and session tracking. Includes accepted
@@ -86,7 +86,7 @@ impl<T: TimePoint> MqttEngine<T> {
     /// retry or stop. Incoming application work must be durably accepted with
     /// its checkpoint; application events themselves are not stored here.
     pub fn snapshot_session(&self) -> Result<ClientSessionState, MqttClientError> {
-        if self.options.sessionless || self.options.client_id.is_empty() {
+        if self.options.sessionless || self.options.local.client_id().is_empty() {
             return Err(invalid(
                 "Checkpointing requires session tracking and a client ID",
             ));
@@ -137,7 +137,7 @@ impl<T: TimePoint> MqttEngine<T> {
         Ok(ClientSessionState {
             version: ClientSessionState::VERSION,
             peer: self.options.peer.clone(),
-            client_id: self.options.client_id.clone(),
+            client_id: self.options.local.client_id().to_string(),
             mqtt_version: self.options.mqtt_version,
             has_session: self.state.has_session,
             session_expiry_interval: self.state.session_expiry,
@@ -190,7 +190,7 @@ impl<T: TimePoint> MqttEngine<T> {
             ));
         }
         if saved.client_id.is_empty()
-            || saved.client_id != self.options.client_id
+            || saved.client_id != self.options.local.client_id()
             || saved.peer != self.options.peer
             || saved.mqtt_version != self.options.mqtt_version
             || !matches!(saved.mqtt_version, 3..=5)

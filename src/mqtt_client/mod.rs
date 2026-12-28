@@ -37,7 +37,10 @@ pub use commands::{
     PublishBuilderError, PublishCommand, PublishCommandBuilder, SubscribeBuilderError,
     SubscribeCommand, SubscribeCommandBuilder, UnsubscribeCommand,
 };
-pub use engine::{MqttEngine, MqttEvent, MqttMessage, OperationKind, PortableMqttEngine};
+pub use engine::{
+    MqttEngine, MqttEvent, MqttMessage, OperationKind, PortableMqttEngine, SharedMqttClientOptions,
+    SharedMqttEngine,
+};
 #[cfg(feature = "quic-proto")]
 pub use engine::{QuicMqttEngine, QuicZeroRttConfig, QuicZeroRttStatus};
 pub use error::{MqttClientError, MqttClientResult};

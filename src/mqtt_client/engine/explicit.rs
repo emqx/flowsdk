@@ -7,6 +7,14 @@ use super::*;
 impl<T: TimePoint> MqttEngine<T> {
     /// Validate configuration and time before allocating the parser.
     pub fn try_new_at(options: MqttClientOptions, now: T) -> Result<Self, MqttClientError> {
+        Self::validate_options(&options, now)?;
+        Ok(Self::new_at(options, now))
+    }
+
+    pub(super) fn validate_options(
+        options: &MqttClientOptions,
+        now: T,
+    ) -> Result<(), MqttClientError> {
         if !matches!(options.mqtt_version, 3..=5)
             || options.parser_buffer_size == 0
             || options.max_event_count == 0
@@ -19,10 +27,11 @@ impl<T: TimePoint> MqttEngine<T> {
                         .into(),
             });
         }
-        Self::check_time_range(&options, now)?;
-        Ok(Self::new_at(options, now))
+        Self::check_time_range(options, now)
     }
+}
 
+impl<T: TimePoint, O: EngineConfig> MqttEngine<T, O> {
     fn clock_error(reason: &str) -> MqttClientError {
         MqttClientError::InvalidConfiguration {
             field: "monotonic_time".into(),

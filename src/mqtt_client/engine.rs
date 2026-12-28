@@ -56,6 +56,7 @@ use super::types::{
     ConnectionResult, PingResult, PublishResult, SubscribeResult, UnsubscribeResult,
 };
 
+mod config;
 mod explicit;
 #[cfg(feature = "std")]
 mod host;
@@ -69,6 +70,8 @@ mod test_support;
 
 /// Engine whose clock is always supplied by the caller, including on hosts.
 pub type PortableMqttEngine = MqttEngine<Timestamp>;
+use config::{Config, EngineConfig};
+pub use config::{SharedMqttClientOptions, SharedMqttEngine};
 use protocol_state::ProtocolState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -228,7 +231,8 @@ pub enum MqttEvent {
 ///
 /// # Usage
 ///
-/// 1. Initialize with `MqttClientOptions`.
+/// 1. Initialize with `MqttClientOptions`. To reuse a template across many engines,
+///    see [`Self::try_new_shared_at`].
 /// 2. Connect the underlying transport (TCP/TLS/QUIC/etc.).
 /// 3. Call `connect()` to initiate the MQTT handshake.
 /// 4. In a loop:
@@ -242,11 +246,11 @@ pub enum MqttEvent {
 /// The engine enforces strict buffer limits to prevent memory exhaustion:
 /// - `outgoing_buffer`: Limits queued packets waiting to be sent. Returns `MqttClientError::BufferFull` if exceeded.
 /// - `events`: Limits pending events. Pauses parsing (back-pressure) if limit reached.
-pub struct MqttEngine<T: TimePoint = DefaultTime> {
+pub struct MqttEngine<T: TimePoint = DefaultTime, O = MqttClientOptions> {
     // Set once at each public explicit-time boundary; nested transitions reuse it.
     now: T,
     state: ProtocolState<T>,
-    options: MqttClientOptions,
+    options: Config<O>,
     session: Option<ClientSession>,
     priority_queue: PriorityQueue<u8, MqttPacket>,
     is_connected: bool,
@@ -293,6 +297,13 @@ impl<T: TimePoint> MqttEngine<T> {
     /// The engine requires strict configuration for buffer limits and timeouts.
     /// Default buffer size for the internal parser is 16KB.
     pub fn new_at(options: MqttClientOptions, now: T) -> Self {
+        Self::with_options(options, now)
+    }
+}
+
+impl<T: TimePoint, O: EngineConfig> MqttEngine<T, O> {
+    fn with_options(options: O, now: T) -> Self {
+        let options = Config { local: options };
         let mqtt_version = options.mqtt_version;
         // Default buffer size 16KB
         let parser = MqttParser::new(options.parser_buffer_size, mqtt_version);
@@ -381,13 +392,13 @@ impl<T: TimePoint> MqttEngine<T> {
         self.parser.parse_level()
     }
 
-    pub fn options(&self) -> &MqttClientOptions {
-        &self.options
+    pub fn options(&self) -> &O {
+        &self.options.local
     }
 
     /// Update automatic reconnect policy. Disabling it cancels pending retries.
     pub fn set_reconnect(&mut self, enabled: bool) {
-        self.options.reconnect = enabled;
+        self.options.local.set_reconnect(enabled);
         if !enabled {
             self.next_reconnect_at = None;
             self.events.retain(|event| {
@@ -416,7 +427,7 @@ impl<T: TimePoint> MqttEngine<T> {
         let scheduled = self.next_reconnect_at;
         self.reset_for_new_transport_inner();
         self.next_reconnect_at = scheduled;
-        if self.options.reconnect {
+        if self.options.local.reconnect() {
             self.schedule_reconnect_inner(now);
         }
     }
@@ -1050,7 +1061,7 @@ impl<T: TimePoint> MqttEngine<T> {
 
         Ok(if self.options.mqtt_version == 5 {
             let connect = connectv5::MqttConnect::new(
-                self.options.client_id.clone(),
+                self.options.local.client_id().to_string(),
                 self.options.username.clone(),
                 self.options.password.clone(),
                 self.options.will.as_deref().cloned(),
@@ -1061,7 +1072,7 @@ impl<T: TimePoint> MqttEngine<T> {
             MqttPacket::Connect5(connect)
         } else {
             let mut connect = connectv3::MqttConnect::new(
-                self.options.client_id.clone(),
+                self.options.local.client_id().to_string(),
                 self.options.keep_alive,
                 self.options.clean_start,
             );
