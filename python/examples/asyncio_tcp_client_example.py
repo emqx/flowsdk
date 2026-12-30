@@ -9,6 +9,7 @@ async/await syntax.
 """
 
 import asyncio
+import secrets
 import time
 from flowsdk import FlowMqttClient
 
@@ -25,7 +26,11 @@ def on_message(topic: str, payload: bytes, qos: int):
 async def main():
     # Create client with message callback
     client_id = f"python_proper_{int(time.time() % 10000)}"
-    client = FlowMqttClient(client_id, on_message=on_message)
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
+    client = FlowMqttClient(client_id, username=username, on_message=on_message)
     
     try:
         # Connect to broker

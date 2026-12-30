@@ -2,6 +2,8 @@
 
 #[path = "support/quic_tls.rs"]
 mod quic_tls;
+#[path = "support/username.rs"]
+mod username;
 
 use flowsdk::mqtt_client::commands::PublishCommand;
 use flowsdk::mqtt_client::engine::{MqttEvent, QuicMqttEngine};
@@ -91,8 +93,14 @@ impl Future for ProtocolDriver {
 
 /// Demonstrates how to use the QuicMqttEngine as a non-tokio async driver.
 pub fn run_example(exit_when_rcvd: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     let mqtt_opts = MqttClientOptions::builder()
         .client_id("no-io-quic-async-client")
+        .username(username)
         .peer("broker.emqx.io:14567")
         .build();
 

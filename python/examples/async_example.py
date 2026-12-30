@@ -1,6 +1,7 @@
 
 import asyncio
 import flowsdk
+import secrets
 import time
 
 from flowsdk import FlowMqttClient, TransportType, MqttOptionsFfi, MqttEngineFfi
@@ -12,12 +13,16 @@ async def main():
     # 1. Create the engine
     import random
     client_id = f"python_async_no_io_{random.randint(1000, 9999)}"
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
     opts = MqttOptionsFfi(
         client_id=client_id,
         mqtt_version=5,
         clean_start=True,
         keep_alive=60,
-        username=None,
+        username=username,
         password=None,
         reconnect_base_delay_ms=1000,
         reconnect_max_delay_ms=30000,

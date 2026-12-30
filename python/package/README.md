@@ -24,12 +24,19 @@ The high-level async client provides a simple asyncio-based API:
 
 ```python
 import asyncio
+import secrets
 from flowsdk import FlowMqttClient
 
 async def main():
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
+
     # Create client with message callback
     client = FlowMqttClient(
         "my_client_id",
+        username=username,
         on_message=lambda topic, payload, qos: print(f"{topic}: {payload}")
     )
     

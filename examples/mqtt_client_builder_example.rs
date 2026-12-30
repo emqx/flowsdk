@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::ConnectionResult;
 use flowsdk::mqtt_client::tokio_async_client::{
     TokioAsyncClientConfig, TokioAsyncMqttClient, TokioMqttEventHandler,
@@ -130,9 +133,15 @@ async fn run_example() -> io::Result<()> {
     println!("\n📋 Example 6: Real Client Connection (if broker available)");
     println!("{}", "-".repeat(60));
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     let options = MqttClientOptions::builder()
         .peer("broker.emqx.io:1883")
         .client_id("builder_example_working_client")
+        .username(username)
         .clean_start(true)
         .keep_alive(60)
         .reconnect(false)

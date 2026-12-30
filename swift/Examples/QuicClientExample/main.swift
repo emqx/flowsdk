@@ -105,12 +105,17 @@ func sendOutgoing(_ engine: QuicMqttEngineFfi, fd: Int32, to addr: inout sockadd
 
 print("Initializing FlowSDK QUIC Swift Example...")
 
+// broker.emqx.io gives each username its own topic space. Use this
+// username in every client that should exchange messages with this one.
+let username = String(format: "emqx-%016llx", UInt64.random(in: .min ... .max))
+print("Username: \(username)")
+
 let opts = MqttOptionsFfi(
     clientId: "swift_quic_\(Int(Date().timeIntervalSince1970) % 100_000)",
     mqttVersion: 5,
     cleanStart: true,
     keepAlive: 30,           // Must match QUIC idle timeout (30 s)
-    username: nil,
+    username: username,
     password: nil,
     reconnectBaseDelayMs: 1_000,
     reconnectMaxDelayMs: 10_000,

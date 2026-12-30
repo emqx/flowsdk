@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Run: cargo run --example tokio_async_mqtt_client_example -- [host:port]
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::{
     ConnectionResult, PingResult, PublishResult, SubscribeResult, UnsubscribeResult,
 };
@@ -143,6 +146,11 @@ impl TokioMqttEventHandler for TokioExampleHandler {
 async fn run_example() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 Starting Tokio Async MQTT Client Example");
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Configure MQTT client options using builder pattern
     let mqtt_options = MqttClientOptions::builder()
         .peer(
@@ -151,6 +159,7 @@ async fn run_example() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "broker.emqx.io:1883".into()),
         )
         .client_id("tokio_async_example_client")
+        .username(username)
         .keep_alive(10)
         .auto_ack(true) // This example leaves receive acknowledgements to the worker.
         .build();

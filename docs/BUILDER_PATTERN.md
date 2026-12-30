@@ -65,6 +65,10 @@ let options = MqttClientOptions::builder()
     .build();
 ```
 
+broker.emqx.io gives each username its own topic space. Replace `my_username` with a unique,
+hard-to-guess username, for example a long random string, and use the same username in all
+clients that need to exchange messages.
+
 ### 4. With Session Expiry
 
 ```rust

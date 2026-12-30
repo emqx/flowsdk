@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::{MqttClient, MqttClientOptions};
 
 fn run_example() -> Result<(), Box<dyn std::error::Error>> {
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Using builder pattern for cleaner configuration
     let opts = MqttClientOptions::builder()
         .peer("broker.emqx.io:1883")
         .client_id("example_client")
+        .username(username)
         .keep_alive(10)
         .reconnect(true)
         .auto_ack(false)

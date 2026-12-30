@@ -7,6 +7,7 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 
 private const val BROKER_HOST = "broker.emqx.io"
 private const val BROKER_PORT = 14567
@@ -17,13 +18,18 @@ private const val RECV_BUFFER_SIZE = 65536
 fun main() {
     println("Initializing FlowSDK QUIC Kotlin Example...")
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    val username = "emqx-%016x".format(SecureRandom().nextLong())
+    println("Username: $username")
+
     // 1. Configure MQTT Options
     val opts = MqttOptionsFfi(
         clientId = "kotlin_quic_${System.currentTimeMillis() % 100000}",
         mqttVersion = 5.toUByte(),
         cleanStart = true,
         keepAlive = 30.toUShort(),  // Match Python default: 30 seconds (was 60)
-        username = null,
+        username = username,
         password = null,
         reconnectBaseDelayMs = 1000.toULong(),
         reconnectMaxDelayMs = 10000.toULong(),

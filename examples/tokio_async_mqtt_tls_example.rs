@@ -24,6 +24,9 @@
 //! The broker.emqx.io certificate is signed by Let's Encrypt, which is
 //! trusted by default on most systems.
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::{
     ConnectionResult, PingResult, PublishResult, SubscribeResult, UnsubscribeResult,
 };
@@ -168,10 +171,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create event handler
     let handler = Box::new(TlsExampleHandler::new("TLS-Client", message_count.clone()));
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Configure MQTT client options with TLS enabled
     let mqtt_options = MqttClientOptions::builder()
         .peer("mqtts://broker.emqx.io:8883") // EMQX public TLS broker (mqtts:// scheme)
         .client_id("flowsdk_tls_example")
+        .username(username)
         .clean_start(true)
         .keep_alive(60)
         .build();

@@ -8,6 +8,7 @@ async/await syntax.
 import asyncio
 import time
 import os
+import secrets
 import sys
 
 # Add the package to path
@@ -31,9 +32,15 @@ async def test_tls():
     if enable_key_log:
         print(f"🔑 TLS key logging enabled → {keylog_file}")
 
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
+
     # We'll use broker.emqx.io:8883 which supports TLS
     client = FlowMqttClient(
         client_id=f"python_tls_test_{int(time.time() % 10000)}",
+        username=username,
         transport=TransportType.TLS,
         insecure_skip_verify=False,  # Skip verification for simplicity in test
         server_name="broker.emqx.io",
