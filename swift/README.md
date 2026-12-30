@@ -21,6 +21,10 @@ From repository root:
 
 LIBRARY_PATH="$PWD/swift/lib" swift build --package-path swift
 
+The examples connect to broker.emqx.io by default, with a random username that they print at
+start. broker.emqx.io gives each username its own topic space: to see the messages in another
+client, such as MQTTX, connect that client with the printed username.
+
 ## 3) Run TCP example
 
 From repository root:

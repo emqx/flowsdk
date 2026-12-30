@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::{ConnectionResult, PublishResult};
 use flowsdk::mqtt_client::{
     MqttClientError, MqttClientOptions, TokioAsyncClientConfig, TokioAsyncMqttClient,
@@ -93,9 +96,15 @@ async fn run_priority_example() -> Result<(), Box<dyn std::error::Error>> {
     println!("  - Priority 50 = Low priority");
     println!("  - Priority 0 (lowest) = Background tasks\n");
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     let mqtt_options = MqttClientOptions::builder()
         .peer("broker.emqx.io:1883")
         .client_id("tokio_priority_example")
+        .username(username)
         .keep_alive(60)
         .auto_ack(true)
         .build();

@@ -14,6 +14,7 @@ TLS Key Logging (for Wireshark):
 """
 import asyncio
 import os
+import secrets
 from flowsdk import FlowMqttClient, TransportType
 
 
@@ -32,9 +33,15 @@ async def main():
     if enable_key_log:
         print(f"🔑 TLS key logging enabled → {keylog_file}")
     
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
+
     # Create QUIC client
     client = FlowMqttClient(
         client_id="quic_test_client",
+        username=username,
         transport=TransportType.QUIC,
         mqtt_version=5,
         insecure_skip_verify=True,  # Skip TLS verification for demo

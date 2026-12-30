@@ -7,6 +7,7 @@ import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import kotlinx.coroutines.*
 
 private const val BROKER_HOST = "broker.emqx.io"
@@ -17,13 +18,18 @@ private const val TICK_INTERVAL_MS = 10L
 fun main() = runBlocking {
     println("Initializing FlowSDK TCP MQTT Kotlin Example...")
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    val username = "emqx-%016x".format(SecureRandom().nextLong())
+    println("Username: $username")
+
     // 1. Configure Options
     val opts = MqttOptionsFfi(
         clientId = "kotlin_tcp_${System.currentTimeMillis() % 100000}",
         mqttVersion = 5.toUByte(),
         cleanStart = true,
         keepAlive = 60.toUShort(),
-        username = null,
+        username = username,
         password = null,
         reconnectBaseDelayMs = 1000.toULong(),
         reconnectMaxDelayMs = 10000.toULong(),

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::{MqttClient, MqttClientOptions};
 use std::io;
 
@@ -8,10 +11,16 @@ fn run_v3_example() -> io::Result<()> {
     println!("{}", "=".repeat(60));
     println!("Testing all MQTT v3.1.1 operations\n");
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Create options for MQTT v3.1.1
     let options = MqttClientOptions::builder()
         .peer("broker.emqx.io:1883")
         .client_id("flowsdk_v3_example")
+        .username(username)
         .mqtt_version(3) // Use MQTT v3.1.1
         .clean_start(true)
         .keep_alive(60)

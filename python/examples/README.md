@@ -2,6 +2,11 @@
 
 This directory contains examples demonstrating various usage patterns of the FlowSDK Python bindings.
 
+The examples connect to the public broker `broker.emqx.io` with a random username, such as
+`emqx-` followed by 16 hex characters, and print it at start. broker.emqx.io gives each username
+its own topic space. To see the messages of an example in another client, such as MQTTX, connect
+that client with the printed username.
+
 ## Quick Start Examples
 
 ### 1. Simple Async Usage (`simple_async_usage.py`)
@@ -101,7 +106,10 @@ FlowSDK supports multiple transport protocols via the unified `FlowMqttClient`:
 
 ### TCP
 ```python
-client = FlowMqttClient("my_client", transport=TransportType.TCP)
+# broker.emqx.io gives each username its own topic space. Use this
+# username in every client that should exchange messages with this one.
+username = f"emqx-{secrets.token_hex(8)}"
+client = FlowMqttClient("my_client", transport=TransportType.TCP, username=username)
 await client.connect("broker.emqx.io", 1883)
 ```
 
@@ -110,7 +118,8 @@ await client.connect("broker.emqx.io", 1883)
 client = FlowMqttClient(
     "my_client", 
     transport=TransportType.TLS,
-    server_name="broker.emqx.io"
+    server_name="broker.emqx.io",
+    username=username,
 )
 await client.connect("broker.emqx.io", 8883)
 ```
@@ -120,7 +129,8 @@ await client.connect("broker.emqx.io", 8883)
 client = FlowMqttClient(
     "my_client",
     transport=TransportType.QUIC,
-    server_name="broker.emqx.io"
+    server_name="broker.emqx.io",
+    username=username,
 )
 await client.connect("broker.emqx.io", 14567, server_name="broker.emqx.io")
 ```

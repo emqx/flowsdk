@@ -1,4 +1,5 @@
 import socket
+import secrets
 import selectors
 import time
 import flowsdk
@@ -32,12 +33,16 @@ def main():
 
     # 1. Create the engine
     client_id = f"python_select_no_io_{int(time.time() % 10000)}"
+    # broker.emqx.io gives each username its own topic space. Use this
+    # username in every client that should exchange messages with this one.
+    username = f"emqx-{secrets.token_hex(8)}"
+    print(f"Username: {username}")
     opts = flowsdk.MqttOptionsFfi(
         client_id=client_id,
         mqtt_version=5,
         clean_start=True,
         keep_alive=60,
-        username=None,
+        username=username,
         password=None,
         reconnect_base_delay_ms=1000,
         reconnect_max_delay_ms=30000,

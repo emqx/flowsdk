@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::{
     ConnectionResult, PingResult, PublishResult, SubscribeResult, UnsubscribeResult,
 };
@@ -162,10 +165,16 @@ async fn run_v3_example() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 Starting MQTT v3.1.1 Tokio Async Client Example");
     println!("{}", "=".repeat(60));
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Configure MQTT client options for MQTT v3.1.1
     let mqtt_options = MqttClientOptions::builder()
         .peer("broker.emqx.io:1883")
         .client_id("tokio_async_v3_example_client")
+        .username(username)
         .mqtt_version(3) // ⚠️ IMPORTANT: Use MQTT v3.1.1
         .keep_alive(60)
         .clean_start(true) // Clean session for v3

@@ -54,7 +54,9 @@ cd kotlin/examples/quic_client
 
 ## What It Does
 
-1. **Connects** to `broker.emqx.io:14567` via QUIC (MQTT over UDP)
+1. **Connects** to `broker.emqx.io:14567` via QUIC (MQTT over UDP), with a random username that it
+   prints at start. broker.emqx.io gives each username its own topic space: to see the messages in
+   another client, such as MQTTX, connect that client with the printed username.
 2. **Subscribes** to topic `test/kotlin/quic` (QoS 1)
 3. **Publishes** message `"Hello from Kotlin QUIC!"` to the same topic
 4. **Receives** the echoed message back from the broker

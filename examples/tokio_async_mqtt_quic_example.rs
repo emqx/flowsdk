@@ -3,6 +3,9 @@
 // QUIC-enabled async MQTT client example
 // Demonstrates using TokioAsyncMqttClient with QUIC transport
 
+#[path = "support/username.rs"]
+mod username;
+
 use flowsdk::mqtt_client::client::{
     ConnectionResult, PingResult, PublishResult, SubscribeResult, UnsubscribeResult,
 };
@@ -158,10 +161,16 @@ async fn run_example(test_mode: bool) -> Result<(), Box<dyn std::error::Error>> 
     println!("📡 Connecting to broker: {}", peer_url);
     println!();
 
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     // Configure MQTT client options with quic:// scheme
     let mqtt_options = MqttClientOptions::builder()
         .peer(&peer_url)
         .client_id("tokio_quic_example_client")
+        .username(username)
         .keep_alive(60)
         .clean_start(true)
         .build();

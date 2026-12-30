@@ -138,12 +138,17 @@ func handleEvent(_ event: MqttEventFfi, engine: MqttEngineFfi, fd: Int32,
 
 print("Initializing FlowSDK TCP Swift Example...")
 
+// broker.emqx.io gives each username its own topic space. Use this
+// username in every client that should exchange messages with this one.
+let username = String(format: "emqx-%016llx", UInt64.random(in: .min ... .max))
+print("Username: \(username)")
+
 let opts = MqttOptionsFfi(
     clientId: "swift_tcp_\(Int(Date().timeIntervalSince1970) % 100_000)",
     mqttVersion: 5,
     cleanStart: true,
     keepAlive: 60,
-    username: nil,
+    username: username,
     password: nil,
     reconnectBaseDelayMs: 1_000,
     reconnectMaxDelayMs: 10_000,

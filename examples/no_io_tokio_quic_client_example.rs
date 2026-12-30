@@ -2,6 +2,8 @@
 
 #[path = "support/quic_tls.rs"]
 mod quic_tls;
+#[path = "support/username.rs"]
+mod username;
 
 use flowsdk::mqtt_client::commands::{PublishCommand, SubscribeCommand};
 use flowsdk::mqtt_client::engine::MqttEvent;
@@ -14,8 +16,14 @@ use std::time::Duration;
 /// in a more low-level, event-driven style where you manually drive the client's event loop.
 /// In most cases, users should prefer higher-level helpers, but this shows direct use of `TokioQuicMqttClient`.
 async fn run_example() -> Result<(), Box<dyn std::error::Error>> {
+    // broker.emqx.io gives each username its own topic space. Use this
+    // username in every client that should exchange messages with this one.
+    let username = username::random();
+    println!("Username: {username}");
+
     let mqtt_opts = MqttClientOptions::builder()
         .client_id("quic-async-wrapper-client")
+        .username(username)
         .peer("broker.emqx.io:14567")
         .build();
 

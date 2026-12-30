@@ -3,12 +3,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -77,8 +79,20 @@ int main(int argc, char **argv) {
   snprintf(client_id, sizeof(client_id), "c_ffi_tcp_%u",
            (unsigned int)(get_time_ms() % 100000));
 
+  // broker.emqx.io gives each username its own topic space. Use this
+  // username in every client that should exchange messages with this one.
+  uint64_t rnd;
+  if (getentropy(&rnd, sizeof(rnd)) != 0) {
+    perror("getentropy");
+    return 1;
+  }
+  char username[32];
+  snprintf(username, sizeof(username), "emqx-%016" PRIx64, rnd);
+  printf("Username: %s\n", username);
+
   MqttOptionsC opts = {0};
   opts.client_id = client_id;
+  opts.username = username;
   opts.mqtt_version = 5;
   opts.clean_start = 1;
   opts.keep_alive = 60;
